@@ -34,7 +34,7 @@ def prepare_dcp_local_seq_lens(
     return dcp_local_seq_lens[:num_reqs_padded]
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_reqs"])
 def _dcp_local_seq_lens_kernel(
     out_ptr,
     seq_lens_ptr,

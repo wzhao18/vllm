@@ -60,7 +60,7 @@ def _kda_recurrent_step(
     return state + correction[:, None] * normalized_k[None, :], correction
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["raw_beta_ptr", "stride_beta_token"])
 def _kda_recoverssm_verify_kernel(
     q_ptr,
     k_ptr,
