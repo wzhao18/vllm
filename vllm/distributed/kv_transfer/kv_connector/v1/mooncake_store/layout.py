@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
     derive_mamba_conv_split,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -39,6 +40,57 @@ def group_compact_kernel_blocks(
     """
     compact = is_non_overlapping_and_dense(cache[0])
     return group_kernel_blocks(cache, num_blocks), compact
+
+
+def _token_unit_geometry(
+    kernel_cache: torch.Tensor, num_blocks: int, block_size: int, row_unit: int
+) -> tuple[int, int, int] | None:
+    """(unit stride, unit bytes, tokens per unit) of the token runs of a layer
+    view inside one manager block, else None (tails of it stay whole blocks).
+
+    - Kernel-block view (`ratio` kernel blocks per manager block): a kernel
+      block holds a fixed run of consecutive tokens, so the first rows of a
+      block are its first kernel blocks whatever the layout inside one (e.g.
+      MXFP4 indexer values and scales).
+    - Manager-block view `[blocks, (1,) block_size, C]` with dense rows (a
+      packed block row): `row_unit` consecutive rows are one unit. Rows are
+      tokens in `row_unit`-token kernel pages, so the runs hold whole pages
+      whatever their inner layout as long as a page is at most `row_unit`
+      rows.
+    """
+    if kernel_cache.dim() < 2 or kernel_cache.shape[0] % num_blocks:
+        return None
+    ratio = kernel_cache.shape[0] // num_blocks
+    elem = kernel_cache.element_size()
+    if ratio > 1:
+        if block_size % ratio:
+            return None
+        unit = kernel_cache[0]
+        unit_stride = kernel_cache.stride(0) * elem
+        tokens = block_size // ratio
+    else:
+        block = kernel_cache[0]
+        dims = [d for d in range(block.dim()) if block.shape[d] != 1]
+        if (
+            row_unit <= 0
+            or block_size % row_unit
+            or not dims
+            or block.shape[dims[0]] != block_size
+        ):
+            return None
+        row = block.select(dims[0], 0)
+        row_bytes = row.numel() * elem
+        if not is_non_overlapping_and_dense(row) or (
+            block.stride(dims[0]) * elem != row_bytes
+        ):
+            return None
+        unit = block.narrow(dims[0], 0, row_unit)
+        unit_stride = row_unit * row_bytes
+        tokens = row_unit
+    unit_len = (sum((n - 1) * s for n, s in zip(unit.shape, unit.stride())) + 1) * elem
+    if not 0 < unit_len <= unit_stride:
+        return None
+    return unit_stride, unit_len, tokens
 
 
 def _schema_fingerprint(parts: tuple[object, ...]) -> str:
@@ -112,6 +164,14 @@ class PoolKey:
     @staticmethod
     def build_key_string(key_prefix: str, chunk_hash: str) -> str:
         return f"{key_prefix}@{chunk_hash}"
+
+    @staticmethod
+    def build_key_strings(
+        key_prefixes: Sequence[str], chunk_hashes: Sequence[str]
+    ) -> list[str]:
+        """`build_key_string` for every hash, each across all prefixes
+        (hash-major: the prefixes of one hash are adjacent)."""
+        return [f"{p}@{h}" for h in chunk_hashes for p in key_prefixes]
 
     def to_string(self) -> str:
         return self.build_key_string(
@@ -251,6 +311,13 @@ class RankLocalStoreLayout(StoreLayout):
         # byte of the group's data, skipping e.g. the padding of a Mamba state
         # up to the attention page size.
         self.block_len: list[int] = []
+        # Tail rows (`store_tail_rows`): per region, the token-unit runs of
+        # each layer view inside one block, as (offset from the block start,
+        # unit stride, unit bytes, tokens per unit). None when some view is
+        # not addressable by token units (then tails stay whole blocks).
+        self._tail_geom: list[list[tuple[int, int, int, int]]] | None = None
+        self._tail_slices: dict[int, list[list[tuple[int, int]]]] = {}
+        self.tail_rows_on = False
 
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
@@ -289,8 +356,9 @@ class RankLocalStoreLayout(StoreLayout):
         base_addrs: list[int] = []
         block_strides: list[int] = []
         block_lens: list[int] = []
+        tail_geom: list[list[tuple[int, int, int, int]]] | None = []
 
-        def add_region(addr: int, block_stride: int, block_len: int) -> None:
+        def add_region(addr: int, block_stride: int, block_len: int) -> int:
             assert 0 < block_len <= block_stride
             index = region_index.get(addr)
             if index is None:
@@ -298,12 +366,18 @@ class RankLocalStoreLayout(StoreLayout):
                 base_addrs.append(addr)
                 block_strides.append(block_stride)
                 block_lens.append(block_len)
-            else:
-                # Several views can share a region (e.g. the layers of a
-                # block-outermost buffer); keep the bytes up to the last one.
-                block_lens[index] = max(block_lens[index], block_len)
+                if tail_geom is not None:
+                    tail_geom.append([])
+                return len(base_addrs) - 1
+            # Several views can share a region (e.g. the layers of a
+            # block-outermost buffer); keep the bytes up to the last one.
+            block_lens[index] = max(block_lens[index], block_len)
+            return index
 
         for cache in kv_caches:
+            unit = _token_unit_geometry(
+                cache, num_blocks, self.block_size, self.hash_block_size
+            )
             segments, block_compact = _layer_block_segments(cache, num_blocks)
             storage = cache.untyped_storage()
             addr, block_stride, block_len = segments[0]
@@ -313,17 +387,91 @@ class RankLocalStoreLayout(StoreLayout):
                 # starts at addr - storage.data_ptr() and spans block_len, so
                 # the block is used up to that end; the region keeps the end
                 # of its last layer.
-                add_region(
+                index = add_region(
                     storage.data_ptr(),
                     block_stride,
                     addr - storage.data_ptr() + block_len,
                 )
+                view_offset = addr - storage.data_ptr()
             else:
                 for segment in segments:
-                    add_region(*segment)
+                    index = add_region(*segment)
+                view_offset = 0
+            if tail_geom is not None and block_compact and unit is not None:
+                tail_geom[index].append((view_offset, *unit))
+            else:
+                tail_geom = None
         self.kv_caches_base_addr = base_addrs
         self.block_stride = block_strides
         self.block_len = block_lens
+        self._tail_geom = tail_geom
+        self._tail_slices = {}
+        self.tail_rows_on = False
+
+    def enable_tail_rows(self) -> bool:
+        """Store a partial tail block as the runs of its first rows only
+        (`store_tail_rows`). Returns whether every view of the group is
+        addressable by token units; if not, tails stay whole blocks."""
+        geom = self._tail_geom
+        self.tail_rows_on = bool(
+            geom
+            and all(geom)
+            and all(
+                off >= 0
+                and off + (self.block_size // tok - 1) * stride + length <= blen
+                for views, blen in zip(geom, self.block_len)
+                for off, stride, length, tok in views
+            )
+        )
+        return self.tail_rows_on
+
+    def tail_unit_tokens(self) -> int:
+        """Row granularity of a tail object (the largest token unit)."""
+        assert self._tail_geom is not None
+        return max(tok for views in self._tail_geom for _, _, _, tok in views)
+
+    def tail_slices(self, rows: int) -> list[list[tuple[int, int]]]:
+        """Per region, the merged (offset, length) runs from the block start
+        that hold the first `rows` tokens of every layer view."""
+        cached = self._tail_slices.get(rows)
+        if cached is not None:
+            return cached
+        assert self.tail_rows_on and 0 < rows < self.block_size
+        out: list[list[tuple[int, int]]] = []
+        for views in self._tail_geom or ():
+            runs = sorted(
+                (off + j * stride, length)
+                for off, stride, length, tok in views
+                for j in range(cdiv(rows, tok))
+            )
+            merged: list[list[int]] = []
+            for start, length in runs:
+                if merged and start <= merged[-1][0] + merged[-1][1]:
+                    end = max(merged[-1][0] + merged[-1][1], start + length)
+                    merged[-1][1] = end - merged[-1][0]
+                else:
+                    merged.append([start, length])
+            out.append([(start, length) for start, length in merged])
+        self._tail_slices[rows] = out
+        return out
+
+    def prepare_value_for_block_rows(
+        self, block_id: int, rows: int
+    ) -> tuple[list[int], list[int]]:
+        """Addresses and sizes of the first `rows` tokens of one block (a
+        tail object under `store_tail_rows`)."""
+        assert self.tail_rows_on and 0 < rows < self.block_size
+        addrs: list[int] = []
+        sizes: list[int] = []
+        length = len(self.block_stride)
+        for index, (base_addr, slices) in enumerate(
+            zip(self.kv_caches_base_addr, self.tail_slices(rows), strict=True)
+        ):
+            block_addr = base_addr + block_id * self.block_stride[index % length]
+            for start, size in slices:
+                addrs.append(block_addr + start)
+                sizes.append(size)
+        return addrs, sizes
 
     def _chunk_blocks(
         self, chunks: Sequence[tuple[int, int]], block_ids: list[int]
