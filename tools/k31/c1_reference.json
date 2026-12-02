@@ -1,0 +1,128 @@
+{
+ "_doc": "K3.1 rebase C1 reference definition (G9 / B10 target). One config for both the C1 step gate and the C1 acceptance E2E: the official 1P1D point (P DCP8 2 nodes -> D DCP16 4 nodes). Read by tools/k31/fold_attribution.py; the stepgate generator and the R E2E render take their C1 shape from here. Values are copied from the official render agx-wave-c1-dcp8-dcp16-k7-v455fz2 (render/config.yaml), its official hour a1379290-agx-wave-c1-dcp8-dcp16-k7-v455fz2-1129190228 (campaign e2e.csv SUB-P1-C1-fz-OFFICIAL, data/kstepfz/split_c1.txt) and R's specialized_decode/tuning.py.",
+ "decision": {
+  "chosen": "official 1P1D C1 point (DCP8 prefill 2n -> DCP16 decode 4n)",
+  "date": "2026-12-03",
+  "why": [
+   "C1 is the official 1P1D point (user 2026-12-02): an R E2E of the same render must land within the same-config noise floor of 1,389 tok/s/GPU @ 925.9. The step gate (stepgate spec.json casesets.c1) and the R render rows (repro_settings.md, C1 D / C1 P / C1 frontend) already describe this point.",
+   "The official hour served the frozen2 image (vLLM c187ac16ee, an ancestor of D 160e88d3a0, 28 commits earlier; Dynamo dab7d493a) with D's code defaults: its decode env sets none of the Rubin fold switches. The gate's A arm is that env on D; AF adds R's full FOLDS; R has them always on.",
+   "Its decode engine is the gate's C1 shape (TP16 DCP16, k7 dspark, 4 nodes, MXFP4 + MoE activation MXFP8, FP8 KV, MXFP4 indexer). At concurrency 1 the served decode is B1 only (split_c1: B1 168,911 steps, B2-3 1,835): the gate's acceptance is B1 (B1 @ 377K is the hour's served p50 context, ctxmax_p50 0.377 M); B2-B16 stay as low-latency regime no-regression checks.",
+   "The hour carries its own served step split (iterlog on all decode ranks, GPU level 1): B1 period p50 4.322 ms is now the reference's own served anchor, not an orientation bound from another config."
+  ],
+  "not_chosen": {
+   "name": "aggregated c1m1 record k31vr-lowlat-c1m1-20261130 (2,044 tok/s/GPU @ 955.8; 1 x TP16 DCP16 agg engine, 4n, max-num-seqs 1)",
+   "why": "not the official C1 point (G9's earlier choice, retired 2026-12-02); its R rows are kept in spec.json casesets.c1.r_render.aggregated for reference only",
+   "reopen_if": "the user moves C1 acceptance back to the aggregated record; then use the r_render.aggregated rows (both backends on the one instance, VLLM_K3_BYTE_DETOK -> renderer byte_detokenizer true) and the record's head v5.2 fold env as A"
+  }
+ },
+ "record": {
+  "name": "SUB-P1-C1-fz-OFFICIAL",
+  "point": "c1-1p1d-dcp8-dcp16-k7",
+  "render": "agx-wave-c1-dcp8-dcp16-k7-v455fz2",
+  "run": "a1379290-agx-wave-c1-dcp8-dcp16-k7-v455fz2-1129190228",
+  "eval_twin": "a1379290-agx-wave-c1-dcp8-dcp16-k7-v455fz2-evpr-1129202030",
+  "cluster": "Hecate, 6 nodes in one NVL72 block (nvlblk11)",
+  "concurrency": 1,
+  "gpus": 24,
+  "duration_s": 3600,
+  "tok_s_gpu": 1389,
+  "p90_interactivity": 925.9,
+  "ttft90_s": 0.28,
+  "e2el90_s": 5.10,
+  "e2e_norm90": 383.7,
+  "ok": 476,
+  "err": 0,
+  "gsm8k_strict": 0.9826,
+  "gsm8k_flexible": 0.9818,
+  "golden_al": 4.16,
+  "role": "1P1D (prefill + decode)",
+  "code": "frozen2 image kimi-k31-wzhao-nov-29-frozen2-c187ac16ee-aarch64: vLLM c187ac16ee (ancestor of D 160e88d3a0) + Dynamo dab7d493a, no overlay; frontend _core ov-dyn-inctok-5a93813fe",
+  "folds": "off: the decode env sets no K31CH_ / K31E2_ / K31EX_ / K31PL_ / K31DSC_ fold switch (D's code defaults)",
+  "iterlog": "on (VLLM_ITERLOG_DIR, all ranks, GPU level 1): served step split data/kstepfz/split_c1.txt"
+ },
+ "shape": {
+  "topology": "1P1D disaggregated",
+  "instances": 2,
+  "gpus": 24,
+  "nodes": 6,
+  "tp": 16,
+  "dcp": 16,
+  "max_num_seqs": 32,
+  "max_num_batched_tokens": 8192,
+  "k": 7,
+  "q": 8,
+  "golden_al": 4.16,
+  "draft": "dspark, probabilistic draft, synthetic rejection",
+  "weights": "MXFP4 release, MoE activation MXFP8, FP8 KV, MXFP4 indexer",
+  "prefix_cache": "policy v2 with Mamba shared-prefix checkpoints on the P; NIXL P -> D KV transfer (decode kv_consumer, DCP pair exchange)",
+  "rows_per_step": "B * q tokens on every decode rank (TP16 = DCP16: each rank sees all rows)",
+  "decode": "4 nodes, 16 GPUs, TP16 DCP16, max-num-seqs 32, MNBT 8192, block 1024, interleave 1, gmu 0.8887, decode_backend latency_specialized (R: sm107_specialized), sparse-indexer-topk-backend deep_select, FLASHINFER_MLA_SPARSE",
+  "prefill": "2 nodes, 8 GPUs, TP8 DCP8 EP, max-num-seqs 32, MNBT 16384, long-prefill-token-threshold 8192 adaptive, prefill-hrrn, block 1024, interleave 1, gmu 0.9117, moe-backend kimi_k3_mega_moe, sparse-indexer-topk-backend trtllm_gvr2"
+ },
+ "record_decode_env": {
+  "K31_SPIN_GUARD": "0",
+  "K31DSC_MLAT": "",
+  "K31DSC_FSS_SCORE": "0",
+  "K31_SKIP_UNAPPLIED_CG_PROFILE": "1",
+  "K3_PIN_CPUS": "1"
+ },
+ "gate": {
+  "caseset": "c1",
+  "a_config": "the official render's decode role args and env (agx-wave-c1-dcp8-dcp16-k7-v455fz2 roles.decode, decode-relevant part); spec.json casesets.c1 a_env 'served'",
+  "arms": {
+   "A": "D + the official render's decode env as served (no fold switches: D's code defaults)",
+   "AF": "A + R's full FOLDS at their served values (every FOLDS row: head v5.2 set, head v5.3-v5.5 rows, K31EX_W2_DENSE, the B1 options SCORE_EARLY / DV_SPREAD, K31PL_FOLD_ROWS)",
+   "AO": "A on the campaign harness (harness-port control)",
+   "R": "rebased branch, translated config (spec.json r_base AF); FOLDS always on (no off switch, settled design)"
+  },
+  "order": ["AO1", "A1", "AF1", "R1", "R2", "AF2", "A2", "AO2"],
+  "verdict": "R vs AF at every case (sg_an.py c1 --a AF1,AF2 --r R1,R2)",
+  "attribution": "AF vs A (sg_an.py c1 --a A1,A2 --r AF1,AF2 --ctl AO1,AO2), then fold_attribution.py attribute; against this folds-off reference every applicable fold row can separate AF from A",
+  "strict_coverage": true,
+  "cases": "B1..B16 @ 78K balanced + B1 @ 377K"
+ },
+ "anchors": {
+  "b1_served_period_ms": 4.322,
+  "b1_served_src": "split_c1 (the reference hour a1379290 itself: frozen2, folds off, iterlog GPU level 1, Bmax 1/1/1, n 168,911); R's C1 served B1 (step timer on the R E2E) should not exceed it",
+  "b1_bench_377k_frozen_ms": 4.262,
+  "rule": "if R's served B1 period (step timer on the R E2E) exceeds the anchor, attribute it with AF - A and R - AF at B1 @ 377K before touching any table"
+ },
+ "known_deltas": [
+  {
+   "fold": "K31PL_FOLD_ROWS",
+   "rows": "24-56",
+   "B": "3-7",
+   "why": "The TP16 KDA fold below 8 requests is in FOLDS now (Rubin tuned-batch provider wiring; DEFERRED is empty), so R vs AF should match at C1 B3-B7. The reference served it off, so it shows in AF - A at B3-B7 (padded fold faster on busy time at B4-B7), not as a gate failure."
+  }
+ ],
+ "e2e": {
+  "cluster": "Hecate",
+  "duration_s": 3600,
+  "render": "agx-wave-c1-dcp8-dcp16-k7-v455fz2-rb9cd24e0ef1 (derived from the official render; docs C1_LAUNCH.md)",
+  "acceptance": "R within the same-config noise floor of the official hour (x and tok/s/GPU; provisional band +-3 %: 1,347-1,431 tok/s/GPU, 898-954 interactivity), TTFT90 ~0.28 s, E2EL90 ~5.10 s, gsm8k strict >= 0.98 (official 0.9826)",
+  "selector": "decode role --additional-config '{\"decode_backend\": \"sm107_specialized\"}' (the render's latency_specialized renamed); prefill role --additional-config '{\"prefill_backend\": \"sm107_specialized\"}' with --attention-config dcp_prefill_layout shardq_v2, dcp_startup_guard true",
+  "render_inputs": [
+   "decode and prefill args as the official render (TP16 DCP16 decode / TP8 DCP8 EP prefill, max-num-seqs 32, MNBT 8192 / 16384, block 1024, interleave 1, prefix-cache-policy v2, the render's compilation configs and capture sizes, k7 dspark probabilistic + synthetic)",
+   "decode: --kernel-config flashinfer_sparse_mla_kernel trtllm (F14/F28: R's FlashInfer 0.7.6 would pick prims_ts and turn the DSA core off)",
+   "--enable-kv-slot-packing, --packed-kv-state-groups 5, --packed-kv-block-size 1024 on P and D (B10/F10/F22; replace VLLM_KIMI_K3_PACKED_BLOCK_SIZE / VLLM_PACKED_KV_STATE_GROUPS)",
+   "NixlConnector extra config on P and D: max_mamba_checkpoint_backoff_tokens 0 (F00), pull_retry_remote_disconnect, kv_lease_pin_s 600, ucx_rndv_pipeline_error_handling false, nic_check strict (F20); decode dcp_pair_exchange true, transport peer_copy (B2/F23); MooncakeStore policies on the P child if present (E4/F24)",
+   "--max-async-kv-loads-per-step 2 on D and P (C-03/E7)",
+   "prefill: --prefill-admission hrrn, --prefill-admission-max-wait-s 30, adaptive LPT 8192 (B3/F21)",
+   "frontend --renderer-kwargs fast_split true, token_cache_bytes 512M, skip_id_validation true; no byte_detokenizer (the 1P1D frontend did not set VLLM_K3_BYTE_DETOK)",
+   "drop every FOLDS / DEFERRED / CONFIG switch name and VLLM_ITERLOG_*; image ships /opt/k3/pinhook, K3_PIN_CPUS=1 (B7)",
+   "the step timer below (replaces VLLM_ITERLOG_* on all P and D ranks)"
+  ],
+  "render_rows_owner": "G8 (repro settings + stepgate translation): spec.json casesets.c1.r_render decode / prefill / frontend rows, generated into repro_settings.md; this list is the C1 reference's input",
+  "steptimer": {
+   "install": "pip install --no-deps --no-build-isolation <R tree>/tools/k31/steptimer (in the image or a host_setup step; the plugin is inert without K31_STEPTIMER_DIR)",
+   "env": {"K31_STEPTIMER_DIR": "/logs/iterlog", "K31_STEPTIMER_RANKS": "all", "K31_STEPTIMER_GPU": "1"},
+   "split": "python -m k31_steptimer.split --run <run dir> --hosts <the 4 decode hosts> --json split_c1_R.json"
+  }
+ },
+ "alternative": {
+  "what": "a new D E2E of this render with R's fold env (the AF configuration) and the step timer",
+  "gives": "an exact served B1 anchor for R's configuration on D code (the official hour ran folds off), and the timer's validation on the 1P1D shape",
+  "cost": "one 6-node hour",
+  "when": "R's C1 E2E misses the official hour's noise floor, or R's served B1 exceeds the anchor and the gate attribution does not explain it"
+ }
+}

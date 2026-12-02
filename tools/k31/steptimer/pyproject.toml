@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "k31-steptimer"
+version = "0.1.0"
+description = "Out-of-tree served-step timer for vLLM (dev-branch iterlog format) and its step split"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.entry-points."vllm.general_plugins"]
+k31_steptimer = "k31_steptimer:register"
+
+[project.scripts]
+k31-step-split = "k31_steptimer.split:main"
+k31-step-compare = "k31_steptimer.compare:main"
+
+[tool.setuptools]
+packages = ["k31_steptimer"]

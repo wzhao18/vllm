@@ -906,6 +906,9 @@ steps:
   - tests/tools/test_dependency_pins.py
   - tools/flashinfer
   - tests/tools/test_kimi_k3_megamoe_flashinfer_patches.py
+  - tools/k31
+  - vllm/models/kimi_k3/nvidia/specialized_decode/tuning.py
+  - tests/tools/test_kimi_k3_k31_tools.py
   - docs/mkdocs/gen_files/generate_argparse.py
   - .buildkite/scripts/check-hybrid-test-deps.py
   - tools/build_hybrid_test_wheels.sh
@@ -930,6 +933,7 @@ steps:
   - pytest -v -s tests/tools/test_check_dead_code.py
   - pytest -v -s tests/tools/test_dependency_pins.py
   - pytest -v -s tests/tools/test_kimi_k3_megamoe_flashinfer_patches.py
+  - pytest -v -s tests/tools/test_kimi_k3_k31_tools.py
 
 - label: ":computer: (CPU) Reasoning + Renderers"
   key: cpu-reasoning-renderers
