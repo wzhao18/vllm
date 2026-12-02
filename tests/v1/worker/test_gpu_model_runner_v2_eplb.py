@@ -89,6 +89,8 @@ def _make_runner(**overrides: Any) -> Any:
         num_spec_tokens_for_verification=0,
     )
     runner.lora_config = None
+    # load_model checks --trim-new-request-token-ids against the model state (F05).
+    runner.scheduler_config = SimpleNamespace(trim_new_request_token_ids=False)
     runner.use_aux_hidden_state_outputs = False
     runner.speculative_config = None
     runner.speculator = None
@@ -138,7 +140,10 @@ def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
     monkeypatch.setattr(
         mrv2,
         "init_model_state",
-        lambda *args: SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        lambda *args: SimpleNamespace(
+            num_new_sampled_tokens_per_step=1,
+            prefetch_step_inputs=lambda: False,  # ModelState's default (F05)
+        ),
     )
     monkeypatch.setattr(
         eplb,
@@ -172,7 +177,10 @@ def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
     monkeypatch.setattr(
         mrv2,
         "init_model_state",
-        lambda *args: SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        lambda *args: SimpleNamespace(
+            num_new_sampled_tokens_per_step=1,
+            prefetch_step_inputs=lambda: False,  # ModelState's default (F05)
+        ),
     )
     monkeypatch.setattr(eplb, "get_mixture_of_experts_model", lambda model: model)
 
@@ -232,7 +240,10 @@ def test_v2_load_model_registers_dspark_speculator_when_supported(monkeypatch):
     monkeypatch.setattr(
         mrv2,
         "init_model_state",
-        lambda *args: SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        lambda *args: SimpleNamespace(
+            num_new_sampled_tokens_per_step=1,
+            prefetch_step_inputs=lambda: False,  # ModelState's default (F05)
+        ),
     )
     monkeypatch.setattr(
         eplb,
