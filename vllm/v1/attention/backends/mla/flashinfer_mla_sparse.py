@@ -27,6 +27,7 @@ from vllm.utils.flashinfer import (
     has_flashinfer_prims_ts_sparse_mla,
     prims_ts_sparse_mla_format_error,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -336,31 +337,16 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
         )
 
         # trtllm-gen's buffers are baked into CUDA graphs, so they reach their
-        # final size here, before the first forward/capture (no lazy regrow):
-        # under DCP the workspace holds the softmax-stats slab, and the
-        # multi-CTA KV counters cover every launch. The prims_ts kernel owns its
-        # own (small) plan workspaces.
+        # final size before the first forward/capture (no lazy regrow). The
+        # memory profile (FlashInferMLASparseImpl.reserve_workspace) already
+        # allocated them, so this is a no-op. The prims_ts kernel owns its own
+        # (small) plan workspaces.
         kv_cache_dtype = (
             getattr(kv_cache_spec, "cache_dtype_str", None)
             or vllm_config.cache_config.cache_dtype
         )
         if not use_prims_ts(vllm_config, kv_cache_dtype):
-            num_q_heads = vllm_config.model_config.get_num_attention_heads(
-                vllm_config.parallel_config
-            )
-            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            if self.dcp_world_size > 1:
-                _get_workspace_buffer(
-                    device,
-                    _required_workspace_bytes(
-                        self.dcp_world_size, num_q_heads, max_tokens
-                    ),
-                )
-            _reserve_kv_counters(
-                device,
-                max_tokens,
-                trtllm_gen_query_heads(num_q_heads * self.dcp_world_size),
-            )
+            _reserve_trtllm_gen_buffers(vllm_config, device, self.dcp_world_size)
 
     def update_draft_decode_metadata(
         self, metadata: FlashInferMLASparseMetadata
@@ -449,14 +435,24 @@ def _required_workspace_bytes(
     if not envs.is_set("VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE"):
         return computed
     env_bytes = envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE
+    padded_heads = trtllm_gen_query_heads(num_heads_per_rank * dcp_world_size)
+    if dcp_world_size > 1 and _trtllm_gen_lse_rows(env_bytes, padded_heads) == 0:
+        min_bytes = compute_trtllm_sparse_mla_workspace_bytes(
+            _DEFAULT_WORKSPACE_BUFFER_SIZE, dcp_world_size, num_heads_per_rank, 1
+        )
+        raise ValueError(
+            f"VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE={env_bytes} leaves no "
+            "softmax-stats slab for DCP sparse MLA; set it to at least "
+            f"{min_bytes} or unset it."
+        )
     if env_bytes < computed:
         logger.warning_once(
             "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=%d is below the %d bytes "
             "computed for the sparse MLA workspace with dcp_world_size=%d, "
             "%d heads/rank and max_num_batched_tokens=%d. Respecting the "
-            "override, but the trtllm-gen kernel may crash with a workspace "
-            "overflow; set VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=%d or unset "
-            "it to use the computed size.",
+            "override; DCP attention will run in more, smaller launches. Set "
+            "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=%d or unset it to use the "
+            "computed size.",
             env_bytes,
             computed,
             dcp_world_size,
@@ -660,6 +656,48 @@ def _reserve_kv_counters(device: torch.device, num_rows: int, num_heads: int) ->
     nbytes = _kv_counter_bytes(num_rows, num_heads, device)
     if _fi_sparse_kv_counters is None or _fi_sparse_kv_counters.nbytes < nbytes:
         _fi_sparse_kv_counters = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+
+
+def _trtllm_gen_lse_rows(workspace_bytes: int, padded_heads: int) -> int:
+    """Rows whose softmax stats fit in a workspace of `workspace_bytes` (the
+    inverse of `compute_trtllm_sparse_mla_workspace_bytes`)."""
+    slab = (
+        workspace_bytes
+        - _DEFAULT_WORKSPACE_BUFFER_SIZE
+        - _TRTLLM_GEN_SOFTMAX_GUARD_BYTES
+    )
+    row_bytes = (
+        _TRTLLM_GEN_SOFTMAX_STAT_BYTES
+        * padded_heads
+        * _TRTLLM_GEN_SOFTMAX_SLOTS_PER_TOKEN
+    )
+    return max(slab, 0) // row_bytes
+
+
+def _trtllm_gen_lse_launch_rows(num_rows: int, max_launch_rows: int) -> int:
+    """Rows per launch that split `num_rows` into the fewest launches of at
+    most `max_launch_rows`, balanced so that no small tail launch picks
+    another kernel tactic."""
+    num_rows = max(num_rows, 1)
+    return cdiv(num_rows, cdiv(num_rows, max_launch_rows))
+
+
+def _reserve_trtllm_gen_buffers(
+    vllm_config: VllmConfig, device: torch.device, dcp_world_size: int
+) -> None:
+    """Allocate the shared trtllm-gen workspace (under DCP with its
+    softmax-stats slab) and multi-CTA KV counters at their final size."""
+    num_q_heads = vllm_config.model_config.get_num_attention_heads(
+        vllm_config.parallel_config
+    )
+    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    if dcp_world_size > 1:
+        _get_workspace_buffer(
+            device, _required_workspace_bytes(dcp_world_size, num_q_heads, max_tokens)
+        )
+    _reserve_kv_counters(
+        device, max_tokens, trtllm_gen_query_heads(num_q_heads * dcp_world_size)
+    )
 
 
 def _kv_counters(num_rows: int, num_heads: int) -> dict[str, torch.Tensor]:
@@ -897,6 +935,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
 
     def reserve_workspace(self) -> None:
         if not self.use_prims_ts:
+            self._reserve_trtllm_gen()
             return
         heads = self.num_heads * self.dcp_world_size
         # ShardQ steps attend their token slice with every TP rank's heads.
@@ -928,6 +967,67 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             steps.append((rank_tokens, shardq_heads))
         peak = max(self._prims_ts_peak_bytes(*step) for step in steps)
         _ = torch.empty(peak, dtype=torch.uint8, device=current_platform.device_type)
+
+    def _reserve_trtllm_gen(self) -> None:
+        """Claim the trtllm-gen path's memory in the profile run, which skips
+        attention: the shared workspace and KV counters at their final size,
+        and one full step's transient working set (the layer's query and its
+        FP8 copy, plus the kernel's buffers for the larger of a full step and
+        a ShardQ token slice)."""
+        vllm_config = get_current_vllm_config()
+        device = torch.device(
+            current_platform.device_type, torch.accelerator.current_device_index()
+        )
+        _reserve_trtllm_gen_buffers(vllm_config, device, self.dcp_world_size)
+
+        scheduler_config = vllm_config.scheduler_config
+        max_tokens = scheduler_config.max_num_batched_tokens
+        qk_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        model_itemsize = vllm_config.model_config.dtype.itemsize
+        fp8_query = is_quantized_kv_cache(self.kv_cache_dtype)
+        q_itemsize = 1 if fp8_query else model_itemsize
+        topk = (
+            self.topk_indices_buffer.shape[1]
+            if self.topk_indices_buffer is not None
+            else 0
+        )
+        layer_query = (
+            max_tokens * self.num_heads * qk_dim * (model_itemsize + int(fp8_query))
+        )
+
+        def kernel_bytes(rows: int, padded_heads: int, query_copy_heads: int) -> int:
+            # bf16 output and int32 physical top-k, plus copies of the query.
+            per_row = padded_heads * self.kv_lora_rank * 2 + topk * 4
+            return rows * (per_row + query_copy_heads * qk_dim * q_itemsize)
+
+        if self.dcp_world_size > 1:
+            heads = self.num_heads * self.dcp_world_size
+            padded = trtllm_gen_query_heads(heads)
+            # The gathered query, a second buffer of its size (the head-padded
+            # copy, or the contiguous copy all_gather makes) and the fp32 LSE.
+            step = kernel_bytes(max_tokens, padded, heads + padded)
+            step += max_tokens * padded * 4
+        else:
+            padded = trtllm_gen_query_heads(self.num_heads)
+            # The head-padded query copy, if any.
+            step = kernel_bytes(
+                max_tokens, padded, padded if padded != self.num_heads else 0
+            )
+        if self.use_shardq:
+            # A rank owns at most two chunks of ceil(n / (2 * world)) per
+            # request (allocate_shardq_buffers), with every rank's heads; the
+            # kernel pads them like the head-sharded query.
+            world = get_tensor_model_parallel_world_size()
+            rows = min(
+                max_tokens,
+                cdiv(max_tokens, world) + 2 * scheduler_config.max_num_seqs,
+            )
+            heads = self.num_heads * world
+            padded = trtllm_gen_query_heads(heads)
+            step = max(
+                step, kernel_bytes(rows, padded, padded if padded != heads else 0)
+            )
+        _ = torch.empty(layer_query + step, dtype=torch.uint8, device=device)
 
     def _prims_ts_peak_bytes(self, num_tokens: int, heads: int) -> int:
         rows = min(num_tokens, self.prims_ts_buckets[-1])
@@ -1112,14 +1212,26 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             (num_tokens, padded_heads, self.kv_lora_rank), dtype=torch.bfloat16
         )
         lse = None
-        if self.need_to_return_lse_for_decode:
-            lse = q.new_empty((num_tokens, padded_heads), dtype=torch.float32)
-
         # One trtllm-gen request per token, and requests map to gridDim.z: a
         # launch over more than 65535 tokens fails without raising and leaves
         # ``out`` unwritten (flashinfer-ai/flashinfer#3125). Launch row chunks.
-        for start in range(0, num_tokens, _TRTLLM_GEN_MAX_REQUESTS):
-            end = min(start + _TRTLLM_GEN_MAX_REQUESTS, num_tokens)
+        launch_rows = _TRTLLM_GEN_MAX_REQUESTS
+        if self.need_to_return_lse_for_decode:
+            # trtllm-gen carves each launch's softmax stats from the workspace
+            # without a bounds check, so a launch must fit the workspace's
+            # softmax-stats slab. Launches run in order on one stream and reuse
+            # the slab.
+            slab_rows = _trtllm_gen_lse_rows(
+                self._workspace_buffer.numel(), padded_heads
+            )
+            assert slab_rows > 0, "workspace has no softmax-stats slab"
+            launch_rows = _trtllm_gen_lse_launch_rows(
+                num_tokens, min(launch_rows, slab_rows)
+            )
+            lse = q.new_empty((num_tokens, padded_heads), dtype=torch.float32)
+
+        for start in range(0, num_tokens, launch_rows):
+            end = min(start + launch_rows, num_tokens)
             extra_kwargs = _kv_counters(end - start, padded_heads)
             if topk_lens is not None:
                 extra_kwargs["sparse_mla_top_k_lens"] = topk_lens[start:end]
