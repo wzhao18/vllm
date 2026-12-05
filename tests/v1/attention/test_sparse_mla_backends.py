@@ -116,6 +116,7 @@ from vllm.v1.attention.backends.mla.flashmla_sparse import (
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
     SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
@@ -2711,14 +2712,15 @@ def test_sparse_mla_index_group_converts_decode_indices_once(monkeypatch):
     torch.testing.assert_close(follower_counts, leader_counts)
 
 
-def test_sparse_mla_index_group_falls_back_for_prefill_sized_batch(monkeypatch):
+def test_sparse_mla_index_groups_convert_prefill_sized_batch_once(monkeypatch):
     device = torch.device(DEVICE_TYPE)
     logical = torch.full((4, 128), -1, dtype=torch.int32, device=device)
     logical[:, 0] = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
     builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=2)
-    group, leader_index = builder.register_layer(True)
-    follower_group, follower_index = builder.register_layer(False)
-    assert follower_group is group
+    # Two groups over three layers; the batch overflows the decode workspace.
+    layers = [builder.register_layer(is_leader) for is_leader in (True, False, True)]
+    assert layers[1][0] is layers[0][0]
+    assert layers[2][0] is not layers[0][0]
 
     metadata = SimpleNamespace(
         block_table=torch.tensor(
@@ -2740,24 +2742,37 @@ def test_sparse_mla_index_group_falls_back_for_prefill_sized_batch(monkeypatch):
         "triton_convert_req_index_to_global_index",
         convert_spy,
     )
-    leader_result = group.convert_logical_to_physical_topk(
-        leader_index,
-        logical,
-        metadata,
-        block_stride_rows=None,
-        return_valid_counts=False,
-    )
-    follower_result = group.convert_logical_to_physical_topk(
-        follower_index,
-        logical,
-        metadata,
-        block_stride_rows=None,
-        return_valid_counts=False,
-    )
+    results = []
+    for group, layer_index in layers:
+        if group is not layers[0][0]:
+            # The second group's indexer selects other tokens.
+            logical[:, 0] = logical[:, 0].flip(0)
+        group.set_logical_topk_ready(layer_index)
+        results.append(
+            group.convert_logical_to_physical_topk(
+                layer_index,
+                logical,
+                metadata,
+                block_stride_rows=None,
+                return_valid_counts=False,
+            ).clone()
+        )
     torch.accelerator.synchronize()
 
+    # One conversion per group, into the overflow buffer the groups share.
     assert calls == 2
-    torch.testing.assert_close(follower_result, leader_result)
+    overflow = layers[0][0].overflow_topk_indices
+    assert layers[2][0].overflow_topk_indices is overflow
+    torch.testing.assert_close(results[1], results[0])
+    expected = convert(
+        metadata.req_id_per_token,
+        metadata.block_table,
+        logical,
+        BLOCK_SIZE=metadata.block_size,
+        NUM_TOPK_TOKENS=logical.shape[1],
+    )
+    torch.testing.assert_close(results[2], expected)
+    assert not torch.equal(results[2], results[0])
 
 
 def test_sparse_mla_index_groups_own_distinct_physical_buffers():
@@ -2775,6 +2790,61 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
     assert first.physical_topk_indices.data_ptr() != (
         second.physical_topk_indices.data_ptr()
     )
+    # Groups run one after another, so they share one overflow buffer.
+    assert first.overflow_topk_indices is second.overflow_topk_indices
+
+
+def test_sparse_mla_overflow_topk_is_shared_by_shape(workspace_init):
+    def builder(rows: int, max_decode_rows: int) -> SparseMLAIndexGroupBuilder:
+        logical = torch.empty((rows, 128), dtype=torch.int32, device=DEVICE_TYPE)
+        return SparseMLAIndexGroupBuilder(logical, max_decode_rows=max_decode_rows)
+
+    # Separate logical buffers of one shape (e.g. a target and its drafter).
+    first, second = builder(8, 2), builder(8, 2)
+    larger = builder(16, 2)
+    fits = builder(8, 7)
+
+    assert first.overflow_topk_indices is second.overflow_topk_indices
+    assert first.overflow_valid_topk_counts is second.overflow_valid_topk_counts
+    assert first.overflow_valid_topk_counts.shape == (8,)
+    assert larger.overflow_topk_indices.shape == (16, 128)
+    # Every batch fits the decode workspace: nothing to overflow into.
+    assert fits.overflow_topk_indices is None
+
+
+def test_sparse_mla_default_index_group_is_sized_for_decode_rows(
+    default_vllm_config, dist_init, workspace_init
+):
+    """A layer built without an index group builder sizes the physical top-k
+    workspace for decode rows, not for every row of the logical buffer."""
+    vllm_config = create_vllm_config(
+        model_name="deepseek-ai/DeepSeek-V3.2",
+        max_model_len=4096,
+        num_gpu_blocks=128,
+        block_size=64,
+        dtype="bfloat16",
+    )
+    with set_current_vllm_config(vllm_config), torch.device(DEVICE_TYPE):
+        logical = torch.empty((4096, 2048), dtype=torch.int32)
+        layer = mla_attention.MLAAttention(
+            num_heads=128,
+            scale=192**-0.5,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            q_lora_rank=1536,
+            kv_lora_rank=512,
+            kv_b_proj=ColumnParallelLinear(512, 128 * 256, bias=False),
+            cache_config=CacheConfig(block_size=64),
+            prefix="placeholder",
+            attn_backend=FlashMLASparseBackend,
+            use_sparse=True,
+            topk_indices_buffer=logical,
+        )
+    group = layer.impl.index_group
+    decode_rows = get_sparse_mla_index_group_max_rows(vllm_config)
+    assert group.physical_topk_indices.shape == (decode_rows + 1, 2048)
+    assert group.overflow_topk_indices.shape == logical.shape
 
 
 @pytest.mark.parametrize(
