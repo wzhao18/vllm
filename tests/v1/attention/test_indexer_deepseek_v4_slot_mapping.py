@@ -531,6 +531,34 @@ def test_compressed_slot_mapping_dcp_uses_rank_local_state_positions():
         assert compressed.tolist() == expected.tolist()
 
 
+@requires_accelerator
+def test_compressed_slot_mapping_pads_unwritten_slots():
+    """Slots no request writes are PAD: tokens past the last request and all
+    of `out` past `num_tokens`."""
+    device = torch.device(DEVICE_TYPE)
+    # A request, then an empty (padded) one; tokens 4 and 5 are graph padding.
+    query_start_loc = torch.tensor([0, 4, 4], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([4, 0], dtype=torch.int32, device=device)
+    block_table = torch.tensor([[3], [0]], dtype=torch.int32, device=device)
+    num_tokens = 6
+    slot_mapping = torch.arange(num_tokens, dtype=torch.int64, device=device)
+    # Longer than one PAD program's block, filled with stale values.
+    out = torch.full((2100,), 7, dtype=torch.int64, device=device)
+    compressed = get_compressed_slot_mapping(
+        num_tokens,
+        slot_mapping,
+        query_start_loc,
+        seq_lens,
+        block_table,
+        block_size=4,
+        compress_ratio=2,
+        out=out,
+    )
+    assert compressed.data_ptr() == out.data_ptr()
+    assert compressed.tolist() == [-1, 3 * 4 + 0, -1, 3 * 4 + 1, -1, -1]
+    assert torch.all(out[num_tokens:] == -1)
+
+
 def test_index_conversion_warmup_uses_physical_block_stride():
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
