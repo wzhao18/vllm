@@ -102,6 +102,7 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseImpl,
     FlashInferMLASparseSM120Backend,
     FlashInferMLASparseTRTLLMBackend,
+    _required_workspace_bytes,
 )
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
     FlashInferMLASparseSM120Impl,
@@ -5415,6 +5416,11 @@ def test_fa4_sparse_hook_routes_lanes(monkeypatch, is_decode):
         topk_indices_buffer=inputs.topk_indices.new_zeros(num_tokens + 1, inputs.topk),
         dcp_world_size=dcp,
         need_to_return_lse_for_decode=True,
+        # trtllm-gen's LSE needs a softmax-stats slab past the base workspace.
+        _workspace_buffer=torch.empty(
+            _required_workspace_bytes(dcp, kernel_heads // dcp, num_tokens),
+            dtype=torch.int8,
+        ),
     )
     convert_topk = MagicMock()
     monkeypatch.setattr(impl, "_convert_logical_to_physical_topk", convert_topk)
