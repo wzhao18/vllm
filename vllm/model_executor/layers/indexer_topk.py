@@ -537,6 +537,9 @@ class SparseIndexerTopk(torch.nn.Module):
     ) -> None:
         """Run the resolved decode top-k implementation, writing into
         topk_indices (int32, -1 fill for rows shorter than topk_tokens).
+
+        Every backend must write all topk_tokens columns of every row:
+        sparse_attn_indexer does not clear the buffer before decode-only steps.
         """
         backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])
         logger.info_once("Sparse indexer decode top-k backend: %s", backend)
