@@ -2741,6 +2741,51 @@ def test_sparse_indexer_decode_topk_explicit_backends(
     ), f"{backend} results don't match torch.topk"
 
 
+@pytest.mark.parametrize("next_n", [1, 4])
+@pytest.mark.parametrize("backend", SPARSE_INDEXER_EXPLICIT_BACKENDS)
+@torch.inference_mode()
+def test_sparse_indexer_decode_topk_writes_rows_in_full(
+    backend: str, next_n: int, workspace_init
+) -> None:
+    """Every decode top-k backend writes all `top_k` columns of each row, -1
+    past a short row, whatever the buffer held before: `sparse_attn_indexer`
+    skips the -1 clear of the buffer on decode-only steps."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+
+    set_random_seed(0)
+    torch.set_default_device("cuda:0")
+
+    top_k = 2048
+    # Short rows (an empty one included) and rows longer than top_k.
+    row_ends = torch.tensor(
+        [0, 1, 7, 513, 2047, 2048, 2049, 5000], dtype=torch.int32, device="cuda"
+    ).repeat(next_n)
+    num_rows = row_ends.numel()
+    seq_lens = row_ends.reshape(-1, next_n)
+    max_seq_len = int(row_ends.max())
+    stride = (max_seq_len + 255) // 256 * 256
+
+    logits = torch.randn(num_rows, stride, dtype=torch.float32, device="cuda")
+    col_idx = torch.arange(stride, device="cuda")
+    logits[col_idx[None, :] >= row_ends[:, None]] = 1e30  # dirty tail
+
+    # Stale entries, outside every row, instead of a -1 fill.
+    indices = torch.full((num_rows, top_k), 12345, dtype=torch.int32, device="cuda")
+    cfg = VllmConfig(kernel_config={"sparse_indexer_topk_backend": backend})
+    with set_current_vllm_config(cfg):
+        SparseIndexerTopk()(logits, seq_lens, next_n, indices, top_k, max_seq_len)
+    torch.accelerator.synchronize()
+
+    for i, row_end in enumerate(row_ends.tolist()):
+        num_valid = min(top_k, row_end)
+        valid = indices[i, :num_valid]
+        assert torch.all(indices[i, num_valid:] == -1), f"{backend}: row {i}"
+        assert torch.all((valid >= 0) & (valid < row_end)), f"{backend}: row {i}"
+        if row_end <= top_k:
+            assert sorted(valid.tolist()) == list(range(row_end))
+
+
 @pytest.mark.parametrize("seq_lens_rank", [1, 2])
 @pytest.mark.parametrize("backend", SPARSE_INDEXER_EXPLICIT_BACKENDS)
 @torch.inference_mode()
