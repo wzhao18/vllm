@@ -21,6 +21,10 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 
 @dataclass
@@ -35,6 +39,10 @@ class SparseMLAIndexGroup:
     physical_topk_ready: torch.Event
     has_indexer: bool
     num_layers: int = 0
+    # Batches with more rows than physical_topk_indices convert here instead;
+    # see _overflow_topk_buffers.
+    overflow_topk_indices: torch.Tensor | None = None
+    overflow_valid_topk_counts: torch.Tensor | None = None
 
     def _current_stream(self) -> Any:
         return current_stream()
@@ -118,20 +126,14 @@ class SparseMLAIndexGroup:
         idx_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_tokens = logical_topk_indices.shape[0]
-        if num_tokens > self.physical_topk_indices.shape[0]:
-            return triton_convert_req_index_to_global_index(
-                req_id_per_token,
-                block_table,
-                logical_topk_indices,
-                BLOCK_SIZE=block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=logical_topk_indices.shape[1],
-                return_valid_counts=return_valid_counts,
-                idx_mapping=idx_mapping,
-            )
-
-        physical_topk_indices = self.physical_topk_indices[:num_tokens]
-        valid_topk_counts = self.valid_topk_counts[:num_tokens]
+        if num_tokens <= self.physical_topk_indices.shape[0]:
+            physical_topk_indices = self.physical_topk_indices[:num_tokens]
+            valid_topk_counts = self.valid_topk_counts[:num_tokens]
+        else:
+            assert self.overflow_topk_indices is not None
+            assert self.overflow_valid_topk_counts is not None
+            physical_topk_indices = self.overflow_topk_indices[:num_tokens]
+            valid_topk_counts = self.overflow_valid_topk_counts[:num_tokens]
         compute_stream = self._current_stream()
         if layer_index == 0:
             if self.has_indexer and not in_piecewise_cudagraph():
@@ -332,6 +334,12 @@ class SparseMLAIndexGroupBuilder:
             if max_decode_rows is None
             else max_decode_rows
         )
+        self.overflow_topk_indices: torch.Tensor | None = None
+        self.overflow_valid_topk_counts: torch.Tensor | None = None
+        if logical_topk_indices.shape[0] > self.max_decode_rows + 1:
+            self.overflow_topk_indices, self.overflow_valid_topk_counts = (
+                _overflow_topk_buffers(logical_topk_indices)
+            )
         self.current_group: SparseMLAIndexGroup | None = None
 
     def register_layer(
@@ -367,6 +375,8 @@ class SparseMLAIndexGroupBuilder:
                 logical_topk_ready=torch.Event(),
                 physical_topk_ready=torch.Event(),
                 has_indexer=is_index_producing_layer,
+                overflow_topk_indices=self.overflow_topk_indices,
+                overflow_valid_topk_counts=self.overflow_valid_topk_counts,
             )
         group = self.current_group
         group_index = group.register_layer(
@@ -375,6 +385,36 @@ class SparseMLAIndexGroupBuilder:
             kv_cache_dtype=kv_cache_dtype,
         )
         return group, group_index
+
+
+def _overflow_topk_buffers(
+    logical_topk_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Top-k indices and valid counts for batches larger than an index group's
+    physical workspace.
+
+    A group's leader converts only after the previous group's layers have read
+    their indices on the compute stream, so every builder of the same shape in a
+    workspace lane shares one pair. Micro-batches run on that one compute stream
+    and share it, as they share the logical buffer.
+    Allocating it at model construction makes the memory profile count it.
+    Without a workspace manager (unit tests), each builder allocates its own
+    pair.
+    """
+    rows, topk = logical_topk_indices.shape
+    dtype = logical_topk_indices.dtype
+    device = logical_topk_indices.device
+    if not is_workspace_manager_initialized():
+        return (
+            torch.empty((rows, topk), dtype=dtype, device=device),
+            torch.empty(rows, dtype=torch.int32, device=device),
+        )
+    manager = current_workspace_manager()
+    key = ("sparse_mla_overflow_topk", rows, topk, dtype)
+    return (
+        manager.get_persistent((*key, "indices"), (rows, topk), dtype),
+        manager.get_persistent((*key, "valid_counts"), (rows,), torch.int32),
+    )
 
 
 def get_sparse_mla_index_group_max_rows(vllm_config: VllmConfig) -> int:
