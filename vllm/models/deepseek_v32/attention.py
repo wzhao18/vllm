@@ -597,6 +597,9 @@ class DeepseekV32Attention(MLAAttention):
             self.layer_name
         )
         if attn_metadata is None:
+            # Profile run: claim the backend's buffers, as
+            # MLAAttention.forward_impl does.
+            self.impl.reserve_workspace()  # type: ignore[attr-defined]
             output.zero_()
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)

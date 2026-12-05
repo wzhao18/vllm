@@ -152,7 +152,14 @@ def test_flashinfer_trtllm_sparse_mla_decode_without_rope(dtype, mode, monkeypat
     empty = counts == 0
     reference_indices = indices.clone()
     reference_indices[:, 0].masked_fill_(empty, 0)
-    workspace = torch.empty(FLASHINFER_WORKSPACE_BUFFER_SIZE, dtype=torch.int8)
+    workspace_bytes = FLASHINFER_WORKSPACE_BUFFER_SIZE
+    if mode == "dcp":
+        # DCP returns LSE, whose softmax stats need a slab past the base.
+        monkeypatch.delenv("VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE", raising=False)
+        workspace_bytes = backend._required_workspace_bytes(
+            2, num_heads // 2, batch_size
+        )
+    workspace = torch.empty(workspace_bytes, dtype=torch.int8)
 
     impl = object.__new__(backend.FlashInferMLASparseImpl)
     impl.qk_nope_head_dim = QK_NOPE_HEAD_DIM
