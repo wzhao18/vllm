@@ -144,6 +144,7 @@ def _make_request_test_llm(
     llm.output_processor = OutputProcessor(None, collect_stats=False)
     llm.engine_core = SimpleNamespace(
         resources=SimpleNamespace(engine_dead=False),
+        prepares_requests=False,
         add_request_async=AsyncMock(side_effect=add_request_async),
         abort_requests_async=AsyncMock(),
         shutdown=MagicMock(),

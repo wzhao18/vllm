@@ -286,6 +286,16 @@ class CacheConfig:
       security risk tolerance against the performance benefits before turning this on.
     - "xxhash_cbor" combines canonical CBOR serialization with xxHash for
       reproducible hashing. Requires the optional `xxhash` package."""
+    frontend_prompt_hash_cache_gb: float = Field(default=0.0, ge=0)
+    """A value above 0 turns on prompt block hashing for prefix caching in the
+    multiprocess Python frontend instead of the engine, with a cache of up to
+    this many GiB of long prompts and their hashes per API process, so that a
+    prompt extending a cached one hashes only its new blocks. No effect with
+    the in-process engine client or the Rust frontend. With the synchronous
+    `LLM` class, a prompt not in the cache is hashed in the caller's thread.
+    Only token prompts of at least 8192 tokens without multi-modal inputs, LoRA
+    or prompt embeds are hashed in the frontend; others are hashed by the
+    engine as before."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
     checkpoints. `0` retains only semantic checkpoints, including the latest
@@ -433,6 +443,7 @@ class CacheConfig:
             "num_gpu_blocks_override",
             "enable_prefix_caching",
             "prefix_caching_hash_algo",
+            "frontend_prompt_hash_cache_gb",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",

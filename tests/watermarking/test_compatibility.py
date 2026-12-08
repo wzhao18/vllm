@@ -248,6 +248,7 @@ def test_direct_async_engine_trace_replay_warns_and_disables(
     engine.engine_core = SimpleNamespace(
         resources=SimpleNamespace(engine_dead=False),
         shutdown=lambda **kwargs: None,
+        prepares_requests=False,
         add_request_async=AsyncMock(),
     )
     engine.output_handler = None
@@ -281,6 +282,7 @@ def test_direct_async_engine_greedy_request_warns_and_disables_watermarking(
     engine.engine_core = SimpleNamespace(
         resources=SimpleNamespace(engine_dead=False),
         shutdown=lambda **kwargs: None,
+        prepares_requests=False,
         add_request_async=AsyncMock(),
     )
     engine.output_handler = None

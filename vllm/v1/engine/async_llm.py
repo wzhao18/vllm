@@ -9,6 +9,8 @@ from copy import copy
 from functools import partial
 from typing import Any
 
+import msgspec
+
 import vllm.envs as envs
 from vllm import TokensPrompt
 from vllm.config import VllmConfig
@@ -88,6 +90,23 @@ from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
+
+
+def _as_prepared(
+    request: EngineCoreRequest, prepared: EngineCoreRequest | None
+) -> EngineCoreRequest:
+    """`request` with the prompt ids and block hashes that
+    `prepare_request_async` set (on `prepared`), if it set any."""
+    if prepared is None or (
+        prepared.prompt_token_ids is request.prompt_token_ids
+        and prepared.block_hashes is request.block_hashes
+    ):
+        return request
+    return msgspec.structs.replace(
+        request,
+        prompt_token_ids=prepared.prompt_token_ids,
+        block_hashes=prepared.block_hashes,
+    )
 
 
 class InputStreamError(Exception):
@@ -341,6 +360,12 @@ class AsyncLLM(EngineClient):
     def get_num_queued_tokens(self) -> int:
         return self.output_processor.get_num_queued_tokens()
 
+    def _check_admission_unless_registered(self, request_id: str, n: int = 1) -> None:
+        """`check_admission`, except for a single-sequence request whose id is
+        already registered (it takes no new slot)."""
+        if n > 1 or not self.output_processor.has_request(request_id):
+            self.check_admission(n, request_id)
+
     def check_admission(self, n: int = 1, request_id: str | None = None) -> None:
         """Reject the request if it would exceed queue limits.
 
@@ -552,6 +577,20 @@ class AsyncLLM(EngineClient):
 
         self.input_processor.assign_request_id(request)
 
+        # The request's prompt ids and block hashes as sent to the engine,
+        # if the engine client prepares them (e.g. frontend prompt hashing).
+        # Prepared before the request is registered anywhere, so that a
+        # cancel or abort meanwhile leaves nothing behind, as one during
+        # tokenization does.
+        prepared = None
+        if self.engine_core.prepares_requests:
+            # Admission is checked first, so that a rejected request costs no
+            # hashing, and again when it is registered, since preparing may
+            # yield to the event loop.
+            num_seqs = 1 if is_pooling else request.params.n
+            self._check_admission_unless_registered(request.request_id, num_seqs)
+            prepared = await self.engine_core.prepare_request_async(request)
+
         # We start the output_handler on the first call to add_request() so
         # we can call __init__ before the event loop, which enables us
         # to handle startup failure gracefully in the OpenAI server.
@@ -564,7 +603,7 @@ class AsyncLLM(EngineClient):
         params = request.params
 
         if is_pooling or params.n == 1:
-            await self._add_request(request, prompt_text, None, 0, queue)
+            await self._add_request(request, prompt_text, None, 0, queue, prepared)
             return queue
 
         parent_params = params
@@ -588,7 +627,9 @@ class AsyncLLM(EngineClient):
                 )
 
             for child_request in child_requests:
-                await self.engine_core.add_request_async(child_request)
+                await self.engine_core.add_request_async(
+                    _as_prepared(child_request, prepared)
+                )
                 if self.log_requests:
                     logger.info("Added request %s.", child_request.request_id)
         except BaseException:
@@ -603,17 +644,16 @@ class AsyncLLM(EngineClient):
         parent_req: ParentRequest | None,
         index: int,
         queue: RequestOutputCollector,
+        prepared: EngineCoreRequest | None = None,
     ):
-        if parent_req is None and not self.output_processor.has_request(
-            request.request_id
-        ):
-            self.check_admission(request_id=request.request_id)
+        if parent_req is None:
+            self._check_admission_unless_registered(request.request_id)
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
 
         # Add the EngineCoreRequest to EngineCore (separate process).
-        await self.engine_core.add_request_async(request)
+        await self.engine_core.add_request_async(_as_prepared(request, prepared))
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)

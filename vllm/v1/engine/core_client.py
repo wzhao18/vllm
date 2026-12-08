@@ -51,6 +51,7 @@ from vllm.v1.engine import (
     EngineCoreRequestType,
     EngineHealthState,
     PauseMode,
+    PrefixHashConfig,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
     UtilityOutput,
@@ -58,6 +59,7 @@ from vllm.v1.engine import (
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.engine.prompt_block_hasher import PromptBlockHasher
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
     CoreEngineActorManager,
@@ -310,6 +312,20 @@ class EngineCoreClient(ABC):
 
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         raise NotImplementedError
+
+    @property
+    def prepares_requests(self) -> bool:
+        """Whether `prepare_request_async` may change requests."""
+        return False
+
+    async def prepare_request_async(
+        self, request: EngineCoreRequest
+    ) -> EngineCoreRequest:
+        """Called only if `prepares_requests`, before the request is
+        registered anywhere; it may yield to the event loop. May return a copy
+        with `prompt_token_ids` and `block_hashes` set; other fields of the
+        returned request are ignored."""
+        return request
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         raise NotImplementedError
@@ -659,6 +675,7 @@ class MPClient(EngineCoreClient):
         self._renderer: BaseRenderer | None = renderer
         self._effective_attention_block_sizes: set[int | None] = set()
         self._kv_event_sources: dict[int, KVEventsConfig] = {}
+        self._prompt_block_hasher: PromptBlockHasher | None = None
 
         # ZMQ setup.
         sync_ctx = zmq.Context(io_threads=2)
@@ -796,6 +813,7 @@ class MPClient(EngineCoreClient):
             # Wait for ready messages from each engine on the input socket.
             identities = set(self.core_engines)
             sync_input_socket = zmq.Socket.shadow(self.input_socket)
+            prefix_hash_configs: list[PrefixHashConfig | None] = []
             while identities:
                 if not sync_input_socket.poll(
                     timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000  # convert to ms
@@ -811,7 +829,12 @@ class MPClient(EngineCoreClient):
                     )
                 identity, payload = sync_input_socket.recv_multipart()
                 identities.remove(identity)
-                self._apply_ready_response(payload)
+                prefix_hash_configs.append(self._apply_ready_response(payload))
+            self._prompt_block_hasher = PromptBlockHasher.create(
+                prefix_hash_configs,
+                vllm_config.cache_config.frontend_prompt_hash_cache_gb,
+                vllm_config.aux_output_config,
+            )
 
             self.core_engine: EngineIdentity = self.core_engines[0]
             self.utility_results: dict[int, AnyFuture] = {}
@@ -888,9 +911,10 @@ class MPClient(EngineCoreClient):
             target=monitor_engine_cores, daemon=True, name="MPClientEngineMonitor"
         ).start()
 
-    def _apply_ready_response(self, payload: bytes) -> None:
+    def _apply_ready_response(self, payload: bytes) -> PrefixHashConfig | None:
         """Decode an EngineCoreReadyResponse and sync any post-initialization
-        config changes (e.g. auto-fitted max_model_len) back to the frontend."""
+        config changes (e.g. auto-fitted max_model_len) back to the frontend.
+        Return the engine's prefix hash config."""
         vllm_config = self.vllm_config
         response = (
             msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
@@ -905,7 +929,7 @@ class MPClient(EngineCoreClient):
             next(iter(sizes)) if len(sizes) == 1 else None
         )
         if response is None:
-            return
+            return None
         vllm_config.model_config.max_model_len = min(
             vllm_config.model_config.max_model_len, response.max_model_len
         )
@@ -965,6 +989,7 @@ class MPClient(EngineCoreClient):
                     setattr(self, attribute, address)
                 else:
                     assert address == existing_address
+        return response.prefix_hash_config
 
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         return dict(self._kv_event_sources)
@@ -1102,7 +1127,13 @@ class SyncMPClient(MPClient):
     def add_request(self, request: EngineCoreRequest) -> None:
         if self.is_dp:
             self.engines_running = True
-        self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
+        packed = _with_packed_prompt(request)
+        if self._prompt_block_hasher is not None:
+            # A newly packed array is the hasher's to keep.
+            packed = self._prompt_block_hasher.add_block_hashes(
+                packed, copy_ids=packed is request
+            )
+        self._send_input(EngineCoreRequestType.ADD, packed)
 
     def abort_requests(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
@@ -1378,6 +1409,25 @@ class AsyncMPClient(MPClient):
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         return await self.call_utility_async("get_supported_tasks")
 
+    @property
+    def prepares_requests(self) -> bool:
+        return self._prompt_block_hasher is not None
+
+    async def prepare_request_async(
+        self, request: EngineCoreRequest
+    ) -> EngineCoreRequest:
+        """Pack the prompt and set its block hashes if the frontend hashes
+        them, yielding to the event loop while hashing a long prompt."""
+        hasher = self._prompt_block_hasher
+        if hasher is None or request.abort_immediately:
+            return request
+        packed = _with_packed_prompt(request)
+        # A newly packed array is the hasher's to keep.
+        hashed = await hasher.add_block_hashes_async(packed, copy_ids=packed is request)
+        # Not hashed (ineligible, or hashing failed): return the request as
+        # is, so add_request_async packs it once, as with the flag off.
+        return request if hashed is packed else hashed
+
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index
         await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
@@ -1558,6 +1608,9 @@ class DPAsyncMPClient(AsyncMPClient):
     """Asyncio-compatible client for multi-proc, multi-engine (data parallel)
     EngineCore. Assumes external load-balancing by default."""
 
+    # Set when an engine added by scale-up turns frontend prompt hashing off.
+    _prompt_hashing_turned_off = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1697,6 +1750,10 @@ class DPAsyncMPClient(AsyncMPClient):
 
         request.current_wave = self.current_wave
         request.client_index = self.client_index
+        if request.block_hashes is not None and self._prompt_hashing_turned_off:
+            # Prepared before an engine added by scale-up turned frontend
+            # hashing off: that engine may hash differently.
+            request = msgspec.structs.replace(request, block_hashes=None)
 
         # The engine that receives it wakes the other ranks if they are idle.
         chosen_engine = self.get_core_engine_for_request(request)
@@ -2088,7 +2145,19 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 )
             identity, payload = sync_input_socket.recv_multipart()
             new_engine_identities.discard(identity)
-            self._apply_ready_response(payload)
+            self._check_new_engine_hashing(self._apply_ready_response(payload))
+
+    def _check_new_engine_hashing(self, config: PrefixHashConfig | None) -> None:
+        """Turn frontend prompt hashing off if an engine added by scale-up
+        hashes prompts differently."""
+        hasher = self._prompt_block_hasher
+        if hasher is not None and config != hasher.config:
+            logger.warning_once(
+                "Turning frontend prompt hashing off: an engine added by "
+                "scale-up hashes prompts differently."
+            )
+            self._prompt_block_hasher = None
+            self._prompt_hashing_turned_off = True
 
     def _make_reconfig_request(
         self,

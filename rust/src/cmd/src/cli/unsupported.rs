@@ -257,6 +257,12 @@ pub struct EngineUnsupportedArgs {
     #[arg(long)]
     pub renderer_num_workers: Option<Noop>,
 
+    /// The size (in GiB) of each Python API process's cache of long prompts
+    /// and their block hashes, used to hash prompts in the frontend. The Rust
+    /// frontend always hashes prompts itself.
+    #[arg(long)]
+    pub frontend_prompt_hash_cache_gb: Option<Noop>,
+
     /// Path to a dynamically reasoning parser plugin that can be dynamically
     /// loaded and registered.
     #[arg(long)]

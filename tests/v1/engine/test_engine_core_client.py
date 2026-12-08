@@ -32,6 +32,7 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreReadyResponse,
     EngineCoreRequest,
+    PrefixHashConfig,
 )
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.core_client import (
@@ -163,7 +164,10 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
     )
     vllm_config = SimpleNamespace(
         parallel_config=parallel_config,
-        cache_config=SimpleNamespace(effective_attention_block_size=None),
+        cache_config=SimpleNamespace(
+            effective_attention_block_size=None, frontend_prompt_hash_cache_gb=0
+        ),
+        aux_output_config=None,
     )
 
     client = core_client_mod.MPClient(
@@ -488,6 +492,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
             coord_store_port=1234,
             coordinator_input_address="tcp://127.0.0.1:1235",
             coordinator_output_address="tcp://127.0.0.1:1236",
+            prefix_hash_config=PrefixHashConfig("sha256", 16, b"n" * 32),
         )
     )
     fields = msgspec.msgpack.decode(payload)
@@ -495,7 +500,8 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
         del fields["effective_attention_block_size"]
     else:
         fields["effective_attention_block_size"] = effective_size
-    client._apply_ready_response(msgspec.msgpack.encode(fields))
+    config = client._apply_ready_response(msgspec.msgpack.encode(fields))
+    assert config == PrefixHashConfig("sha256", 16, b"n" * 32)
     assert client.vllm_config.cache_config.block_size == 1056
     cache_config = client.vllm_config.cache_config
     assert cache_config.effective_attention_block_size == effective_size

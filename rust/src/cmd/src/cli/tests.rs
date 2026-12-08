@@ -3334,6 +3334,8 @@ fn noop_args_are_accepted() {
         "--aggregate-engine-logging",
         "--uvicorn-log-level",
         "debug",
+        "--frontend-prompt-hash-cache-gb",
+        "4",
     ])
     .expect("no-op flags are accepted");
 
@@ -3347,7 +3349,7 @@ fn noop_args_are_accepted() {
         "--output-listener-fd",
         "999998",
         "--args-json",
-        r#"{"model_tag":"Qwen/Qwen3-0.6B","disable_fastapi_docs":true,"enable_offline_docs":true,"aggregate_engine_logging":true,"uvicorn_log_level":"debug"}"#,
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","disable_fastapi_docs":true,"enable_offline_docs":true,"aggregate_engine_logging":true,"uvicorn_log_level":"debug","frontend_prompt_hash_cache_gb":4}"#,
     ])
     .expect("no-op fields are accepted");
 }
