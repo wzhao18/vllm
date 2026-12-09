@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV cache helper for store."""
 
+import functools
 import math
 import time
 from collections import defaultdict
@@ -675,6 +676,54 @@ def transfer_block_positions(
     return expand_block_ids(block, transfer_blocks_per_block)[:num_transfer_blocks]
 
 
+@functools.cache
+def dcp_shared_rank_pairs(
+    dcp_size: int, interleave: int, remote_dcp_size: int, remote_interleave: int
+) -> frozenset[tuple[int, int]]:
+    """The `(DCP rank, remote DCP rank)` pairs holding a token of a request in
+    common.
+
+    A side of DCP size `W` and interleave `I` gives token `t` to DCP rank
+    `t // I % W`; a side without DCP holds every token. The owners on both
+    sides stay the same over `gcd(I, I')` tokens and repeat every
+    `lcm(I * W, I' * W')` tokens, so one period decides. With equal
+    interleaves, two ranks hold tokens in common when they agree modulo the
+    greatest common divisor of the DCP sizes.
+    """
+    # A side without DCP holds every token, whatever its interleave.
+    if dcp_size == 1:
+        interleave = remote_interleave
+    if remote_dcp_size == 1:
+        remote_interleave = interleave
+    unit = math.gcd(interleave, remote_interleave)
+    period = math.lcm(interleave * dcp_size, remote_interleave * remote_dcp_size)
+    return frozenset(
+        (t // interleave % dcp_size, t // remote_interleave % remote_dcp_size)
+        for t in range(0, period, unit)
+    )
+
+
+@functools.cache
+def dcp_rank_run(
+    dcp_size: int, interleave: int, remote_dcp_size: int, remote_interleave: int
+) -> int:
+    """The fewest consecutive DCP ranks, starting at a multiple of that many,
+    among which every remote DCP rank finds one holding a token in common with
+    it: `gcd(W, W')` when the interleaves are equal."""
+    partners: list[set[int]] = [set() for _ in range(dcp_size)]
+    for rank, remote_rank in dcp_shared_rank_pairs(
+        dcp_size, interleave, remote_dcp_size, remote_interleave
+    ):
+        partners[rank].add(remote_rank)
+    for run in range(1, dcp_size + 1):
+        if dcp_size % run == 0 and all(
+            len(set().union(*partners[start : start + run])) == remote_dcp_size
+            for start in range(0, dcp_size, run)
+        ):
+            return run
+    return dcp_size
+
+
 def contiguous_byte_ranges(
     pairs: Iterable[tuple[torch.Tensor, torch.Tensor]],
 ) -> list[tuple[int, int, int]]:
@@ -773,6 +822,9 @@ class EngineTransferInfo:
     remote_dcp_size: int = 1
     """Remote decode context parallel size."""
 
+    remote_cp_interleave: int = 0
+    """Tokens per remote DCP rank chunk; 0: the remote logical block."""
+
 
 # ---- Transfer topology ----
 
@@ -791,11 +843,17 @@ class TransferTopology:
     attn_backends: list[type[AttentionBackend]]
     dcp_size: int = 1
     tensor_shape: torch.Size | None = None
+    cp_interleave: int | None = None
+    """Tokens per DCP rank chunk; None: `block_size`."""
+    has_tp_only_shards: bool = False
+    """Whether some cache is sharded across TP but not DCP (recurrent state, or
+    an attention cache DCP holds whole): its ranks pair by TP alone."""
 
     def __post_init__(self):
         self.local_physical_heads = max(1, self.total_num_kv_heads // self.tp_size)
 
         self._engines: dict[tuple[EngineId, int], EngineTransferInfo] = {}
+        self._consumer_counts: dict[tuple, int] = {}
 
     # ============================================================
     # Engine registration
@@ -839,6 +897,11 @@ class TransferTopology:
         rank's DCP identity is always exactly `tp_rank % dcp_size`.
         """
         return self.tp_rank % self.dcp_size
+
+    @property
+    def interleave(self) -> int:
+        """Tokens of a request a DCP rank holds in a row."""
+        return self.cp_interleave or self.block_size
 
     # ============================================================
     # Common methods
@@ -894,34 +957,58 @@ class TransferTopology:
         return self.is_mla or self.tp_size > self.total_num_kv_heads
 
     def handshake_target_ranks(
-        self, remote_tp_size: int, remote_dcp_size: int = 1
+        self,
+        remote_tp_size: int,
+        remote_dcp_size: int = 1,
+        remote_interleave: int | None = None,
     ) -> list[int]:
         """The remote TP ranks this rank handshakes with: those holding some
-        of what it holds. Pure math on the TP and DCP sizes of the two
-        sides; the remote engine need not be registered yet.
+        of what it holds. Pure math on the TP and DCP sizes and interleaves of
+        the two sides; the remote engine need not be registered yet.
 
-        DCP: a DCP rank holds every `dcp_size`-th block of a request from
-        its `dcp_rank`-th, so two ranks hold blocks in common when their
-        DCP ranks agree modulo `shared`, the greatest common divisor of the
-        DCP sizes.
+        DCP: a DCP rank holds every `dcp_size`-th chunk of `interleave` tokens
+        of a request from its `dcp_rank`-th (`dcp_shared_rank_pairs`).
 
         TP: the ranks of a DCP group hold the same shards of a layer, so
         along what TP shards the remote counts as its DCP groups (as its
-        ranks, without DCP). Our ranks holding blocks in common with a
-        remote rank are every `shared`-th of ours, and each talks to the
-        groups at its place among those, so that every remote rank hears
-        from one. With two such ranks and four remote groups:
+        ranks, without DCP). Our ranks are taken in runs of `shared`, the
+        fewest in which every remote DCP rank finds one holding blocks in
+        common with it, and each run talks to the groups at its place, so
+        that every remote rank hears from one. With two runs and four remote
+        groups:
 
-            every `shared`-th of ours  | 0                 | 1                 |
+            runs of `shared` of ours   | 0                 | 1                 |
             remote DCP groups          | group 0 | group 1 | group 2 | group 3 |
+
+        Caches sharded across TP but not DCP add the remote ranks holding this
+        rank's shards. E.g. rank `r` at TP16 and DCP16 reads every cache from
+        rank `r // 2` of a remote at TP8 and DCP8 whose blocks are twice as
+        large as ours.
         """
+        ranks = self._dcp_target_ranks(
+            remote_tp_size, remote_dcp_size, remote_interleave
+        )
+        if self.has_tp_only_shards:
+            ranks = sorted(set(ranks) | set(self._dcp_target_ranks(remote_tp_size, 1)))
+        return ranks
+
+    def _dcp_target_ranks(
+        self,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        remote_interleave: int | None = None,
+    ) -> list[int]:
         if remote_tp_size % remote_dcp_size:
             raise NotImplementedError(
                 f"A remote of tensor parallel size {remote_tp_size} cannot have "
                 f"DCP size {remote_dcp_size}."
             )
+        if remote_interleave is None:
+            remote_interleave = self.interleave
         num_dcp_groups = remote_tp_size // remote_dcp_size
-        shared = math.gcd(self.dcp_size, remote_dcp_size)
+        shared = dcp_rank_run(
+            self.dcp_size, self.interleave, remote_dcp_size, remote_interleave
+        )
         place, num_places = self.tp_rank // shared, self.tp_size // shared
         assert num_places % num_dcp_groups == 0 or num_dcp_groups % num_places == 0, (
             f"Local tensor parallel size {self.tp_size} and remote tensor "
@@ -937,28 +1024,61 @@ class TransferTopology:
             for rank in range(
                 dcp_group * remote_dcp_size, (dcp_group + 1) * remote_dcp_size
             )
-            if self.shares_blocks(rank, remote_dcp_size)
+            if self.shares_blocks(rank, remote_dcp_size, remote_interleave)
         ]
 
-    def shares_blocks(self, remote_rank: int, remote_dcp_size: int) -> bool:
-        """Whether a remote rank holds blocks of a request that this rank
-        holds too."""
-        shared = math.gcd(self.dcp_size, remote_dcp_size)
-        return (remote_rank % remote_dcp_size - self.dcp_rank) % shared == 0
+    def shares_blocks(
+        self,
+        remote_rank: int,
+        remote_dcp_size: int,
+        remote_interleave: int | None = None,
+    ) -> bool:
+        """Whether a remote rank holds tokens of a request that this rank
+        holds too. `remote_interleave` defaults to ours."""
+        if remote_interleave is None:
+            remote_interleave = self.interleave
+        pairs = dcp_shared_rank_pairs(
+            self.dcp_size, self.interleave, remote_dcp_size, remote_interleave
+        )
+        return (self.dcp_rank, remote_rank % remote_dcp_size) in pairs
 
-    def dcp_consumer_count(self, remote_tp_size: int, remote_dcp_size: int) -> int:
-        """How many local ranks (in aggregate) read from a given remote rank.
+    def dcp_consumer_count(
+        self,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        remote_rank: int | None = None,
+        remote_interleave: int | None = None,
+    ) -> int:
+        """How many local ranks (in aggregate) handshake with a remote rank,
+        by default the first this rank handshakes with.
 
-        Used by the producer side to know how many reader notifications to
-        wait for before freeing a request's blocks.
+        Each of them notifies the remote rank once per request, so the
+        producer side waits for this many notifications before freeing a
+        request's blocks.
         """
-        remote_rank = self.handshake_target_ranks(remote_tp_size, remote_dcp_size)[0]
-        return sum(
-            remote_rank
-            in replace(self, tp_rank=tp_rank).handshake_target_ranks(
-                remote_tp_size, remote_dcp_size
+        sizes = (remote_tp_size, remote_dcp_size, remote_interleave)
+        if remote_rank is None:
+            remote_rank = self.handshake_target_ranks(*sizes)[0]
+        local = (self.tp_size, self.dcp_size, self.interleave, self.has_tp_only_shards)
+        key = (*local, *sizes, remote_rank)
+        if key not in self._consumer_counts:
+            self._consumer_counts[key] = sum(
+                remote_rank
+                in replace(self, tp_rank=tp_rank).handshake_target_ranks(*sizes)
+                for tp_rank in range(self.tp_size)
             )
-            for tp_rank in range(self.tp_size)
+        return self._consumer_counts[key]
+
+    def remote_consumer_count(
+        self, remote_engine_id: EngineId, remote_rank: int, remote_pp_rank: int = 0
+    ) -> int:
+        """`dcp_consumer_count` of a rank of a registered remote engine."""
+        info = self._engines[(remote_engine_id, remote_pp_rank)]
+        return self.dcp_consumer_count(
+            info.remote_tp_size,
+            info.remote_dcp_size,
+            remote_rank,
+            info.remote_cp_interleave or None,
         )
 
     def target_remote_ranks(

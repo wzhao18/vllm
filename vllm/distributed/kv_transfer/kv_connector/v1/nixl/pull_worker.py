@@ -4,6 +4,7 @@
 
 import math
 import time
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -22,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import _is_attention_spec
 from vllm.logger import init_logger
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -222,14 +224,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         source_ranks = self.source_ranks[engine_id]
         all_source_ranks = sorted(set().union(*source_ranks))
         remote_info = self.transfer_topo.get_engine_info(engine_id)
-        # Local ranks reading each remote rank, all of which must notify it.
-        num_consumers = self.transfer_topo.dcp_consumer_count(
-            remote_info.remote_tp_size, remote_info.remote_dcp_size
-        )
+        remote_agents = self._remote_agents[engine_id]
+        # Per remote rank, the local ranks handshaking with it, all of which
+        # must notify it.
+        num_consumers = {
+            rank: self.transfer_topo.remote_consumer_count(engine_id, rank)
+            for rank in {*all_source_ranks, *(rank for _, rank in remote_agents)}
+        }
         # One stage per PP rank of the remote; a PP=1 remote is a single stage.
         stages = self._remote_stages[engine_id]
 
         dcp_active = self.dcp_size > 1 or remote_info.remote_dcp_size > 1
+        # Under DCP, the attention groups both sides hold whole: they pair by
+        # TP alone, from the last token.
+        whole: Collection[int] = ()
+        if dcp_active:
+            held = next((s.dcp_whole_groups for s in stages.values()), None)
+            whole = self._dcp_replicated_groups if held is None else held
         different_block_sizes = (
             self.block_size != remote_info.remote_block_size
             or remote_info.remote_physical_blocks_per_logical
@@ -244,11 +255,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 for g in range(num_groups)
             ]
 
+        remote_physical = self._remote_physical_blocks_per_group[engine_id]
         if (
             local_block_ids
             and different_block_sizes
-            and not dcp_active
             and meta.remote.num_tokens is None
+            and (
+                not dcp_active
+                # Groups held whole pair from the last token.
+                or any(
+                    self.block_size * self._physical_blocks_per_group[group]
+                    != remote_info.remote_block_size
+                    * remote_physical[self.remote_group_ids[engine_id][group]]
+                    for group in whole
+                )
+            )
         ):
             # P's block size is only known after the handshake, so this is the
             # earliest point to reject a pull the blocks can't be paired for.
@@ -268,7 +289,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             return
 
         remote_block_ids = self._logical_to_kernel_block_ids(
-            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
+            meta.remote.block_ids, remote_physical
         )
         meta.remote.block_ids = remote_block_ids
         # The remote cache group each of ours pairs with (`_pair_regions`).
@@ -303,9 +324,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # the request (`_pair_blocks`).
             transfer_group_ids = self.kv_cache_config.transfer_group_ids
             covered = [range(0)] * num_groups
-            # The blocks past the last token are only left out when the
-            # receive post-process zeroes them.
-            num_tokens = meta.remote.num_tokens if not dcp_active else None
 
             def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
                 """Our blocks of a cache group and the remote rank's blocks
@@ -314,11 +332,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 local = list(local_block_ids[group])
                 remote = list(remote_block_ids[remote_group])
                 ranks = source_ranks[group]
-                # Every remote rank holds a DCP-replicated group whole: read
-                # it from one.
-                replicated = dcp_active and group in self._dcp_replicated_groups
+                # Both sides hold the group whole. Every remote rank holding
+                # an MLA cache holds the same: read it from one. Ranks holding
+                # heads each hold their own.
+                replicated = dcp_active and group in whole
                 if rank not in ranks or (
-                    replicated and rank != ranks[self.tp_rank % len(ranks)]
+                    replicated
+                    and issubclass(self._group_spec_types[group], MLAAttentionSpec)
+                    and rank != ranks[self.tp_rank % len(ranks)]
                 ):
                     return [], []
                 # A hybrid model's decode may hold one more state block than
@@ -332,7 +353,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     f"prefill sent {len(remote)}"
                 )
                 # DCP shares out a request's blocks from its first, so the
-                # blocks in our prefix cache have to be counted.
+                # blocks in our prefix cache have to be counted. Otherwise the
+                # blocks past the last token are left out, and the receive
+                # post-process zeroes them.
                 counts_from_first_token = dcp_active and not replicated
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
@@ -346,13 +369,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         if counts_from_first_token
                         else None
                     ),
-                    num_tokens=num_tokens,
+                    num_tokens=(
+                        None if counts_from_first_token else meta.remote.num_tokens
+                    ),
                 )
-                # Only a DCP-replicated group is read whole. Otherwise the
-                # remote rank may lack blocks we hold: a DCP rank allocates
+                # A group held whole is read whole, but for the blocks of a
+                # sliding window before the remote's window starts. Otherwise
+                # the remote rank may lack blocks we hold: a DCP rank allocates
                 # past the last token, and with different block sizes the
                 # receive post-process zeroes what no read covers.
-                if covered[group].start and replicated:
+                if (
+                    covered[group].start
+                    and replicated
+                    and not self.kv_cache_config.transfer_groups[
+                        group
+                    ].sliding_window_reach
+                ):
                     raise ValueError("Remote KV pages do not cover the requested range")
                 return local, remote
 
@@ -374,8 +406,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         ),
                     )
                 reads[rank] = (local_ids, remote_ids)
-            if not dcp_active:
-                meta.covered_sub_blocks = covered
+            meta.covered_sub_blocks = covered
 
         # D may have to perform multiple reads from different remote ranks.
         for rank, (local_ids, remote_ids) in reads.items():
@@ -403,7 +434,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     request_id=req_id,
                     dst_engine_id=meta.remote.engine_id,
                     remote_request_id=meta.remote.request_id,
-                    expected_consumers=num_consumers,
+                    expected_consumers=num_consumers[rank],
                     awaiting_kvs=meta.awaiting_kvs,
                     stage=stage,
                 ):
@@ -416,11 +447,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         read_ranks = {
             (stage.pp_rank, rank) for rank in reads for stage in stages.values()
         }
-        notif_id = f"{meta.remote.request_id}:{num_consumers}".encode()
-        remote_agents = self._remote_agents[meta.remote.engine_id]
         for rank_to_notify, agent in remote_agents.items():
             if rank_to_notify in read_ranks:
                 continue
+            notif_id = (
+                f"{meta.remote.request_id}:{num_consumers[rank_to_notify[1]]}"
+            ).encode()
             try:
                 self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
             except Exception as e:
@@ -645,9 +677,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     )
                     continue
 
-                # Every reader of this req_id reports the same count (it's
-                # derived from aggregate topology, not the specific rank),
-                # so repeated notifications never disagree on it.
+                # Every reader of this rank reports the same count (it's
+                # derived from aggregate topology, not the reading rank), so
+                # repeated notifications never disagree on it.
                 self.expected_consumer_notifications_by_req[req_id] = int(
                     expected_consumers
                 )

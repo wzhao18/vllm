@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+    remote_cp_interleave,
+)
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
@@ -138,26 +141,30 @@ def validate_remote_agent_handshake(
     remote_physical_per_logical = max(
         nixl_agent_meta.physical_blocks_per_group, default=1
     )
-    # DCP shares out a request's logical blocks among ranks, and they are only
-    # paired with blocks of the same size.
-    if (worker.dcp_size > 1 or remote_dcp_size > 1) and (
-        worker.block_size * worker._physical_blocks_per_logical_kv_block
-        != nixl_agent_meta.block_size * remote_physical_per_logical
-    ):
-        raise NotImplementedError("DCP requires matching P/D logical block sizes")
-    if worker._has_mamba and worker.dcp_size != remote_dcp_size:
-        raise RuntimeError(
-            "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
-            f"got local={worker.dcp_size}, remote={remote_dcp_size}."
-        )
-    if worker._dcp_replicated_groups and (
-        worker.dcp_size > 1 or (remote_dcp_size > 1 and worker._TRANSFER_MODE != "pull")
+    dcp = worker.dcp_size > 1 or remote_dcp_size > 1
+    # DCP shares out a request's logical blocks among ranks. They pair by
+    # position with blocks of a size that divides theirs or that theirs
+    # divides, moved in units of the smaller.
+    block = worker.block_size * worker._physical_blocks_per_logical_kv_block
+    remote_block = nixl_agent_meta.block_size * remote_physical_per_logical
+    if dcp and (
+        max(block, remote_block) % min(block, remote_block)
+        or worker.block_size % nixl_agent_meta.block_size
     ):
         raise NotImplementedError(
-            "NIXL with a DCP-replicated MLA draft cache only supports "
-            "pulling from a DCP prefill into a non-DCP decode: "
+            "DCP requires matching P/D logical block sizes or ones that divide "
+            f"one another: local {block}, remote {remote_block} (kernel blocks: "
+            f"local {worker.block_size}, remote {nixl_agent_meta.block_size})."
+        )
+    if worker._dcp_replicated_groups and dcp and worker._TRANSFER_MODE != "pull":
+        raise NotImplementedError(
+            "NIXL with a DCP-replicated MLA draft cache only supports pulls: "
             f"local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}, "
             f"transfer_mode={worker._TRANSFER_MODE}."
+        )
+    if dcp and worker._TRANSFER_MODE == "pull":
+        _validate_dcp_interleave(
+            worker, nixl_agent_meta, remote_dcp_size, block == remote_block
         )
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
@@ -189,8 +196,10 @@ def validate_remote_agent_handshake(
             "Different NIXL cache-group layouts with DCP require matching "
             "logical and physical block sizes"
         )
+    # Under DCP, prefix cache hits pair blocks by position instead.
     if (
         worker._has_mamba
+        and not dcp
         and remote_physical_per_logical != worker._physical_blocks_per_logical_kv_block
         and worker.vllm_config.cache_config.enable_prefix_caching
     ):
@@ -266,3 +275,84 @@ def validate_remote_agent_handshake(
         assert len(nixl_agent_meta.region_group_ids) == num_remote_regions
     if nixl_agent_meta.region_mem_types is not None:
         assert len(nixl_agent_meta.region_mem_types) == num_remote_regions
+
+
+def _validate_dcp_interleave(
+    worker: "NixlBaseConnectorWorker",
+    nixl_agent_meta: NixlAgentMetadata,
+    remote_dcp_size: int,
+    same_blocks: bool,
+) -> None:
+    """Refuse a DCP pull whose two sides share out tokens in ways the pairing
+    does not follow. Blocks pair by position when a DCP rank holds whole
+    blocks: the interleave is the logical block, which NIXL resolves it to
+    when `--cp-kv-cache-interleave-size` is left unset. A side's DCP shares
+    out the same cache groups as the other side's."""
+    assert worker.transfer_topo is not None
+    interleave = worker.transfer_topo.interleave
+    remote_interleave = remote_cp_interleave(nixl_agent_meta)
+    remote_groups = worker.remote_group_ids.get(nixl_agent_meta.engine_id, [])
+    groups = worker.kv_cache_config.transfer_groups
+    remote_sharded = nixl_agent_meta.group_dcp_sharded
+    paired = [
+        (group, remote_groups[i], remote_sharded[remote_groups[i]])
+        for i, group in enumerate(groups)
+        if isinstance(group.distinct_specs[0], AttentionSpec)
+        and i < len(remote_groups)
+        and remote_groups[i] < len(remote_sharded)
+    ]
+    hint = "leave --cp-kv-cache-interleave-size unset to use the logical block"
+    if worker.dcp_size == remote_dcp_size and same_blocks:
+        # Equal geometry pairs the slots of both sides one to one.
+        if (
+            worker.dcp_size > 1
+            and nixl_agent_meta.cp_kv_cache_interleave_size
+            and nixl_agent_meta.cp_kv_cache_interleave_size != interleave
+        ):
+            raise NotImplementedError(
+                "DCP pulls between peers of the same DCP size and block size "
+                f"require the same interleave: local {interleave}, remote "
+                f"{nixl_agent_meta.cp_kv_cache_interleave_size}."
+            )
+    else:
+        if worker.dcp_size > 1 and any(
+            group.dcp_sharded and group.block_size != interleave
+            for group in groups
+            if isinstance(group.distinct_specs[0], AttentionSpec)
+        ):
+            raise NotImplementedError(
+                "DCP pulls between peers of different DCP sizes or block sizes "
+                f"require an interleave of a logical block, got {interleave}: "
+                f"{hint}."
+            )
+        if remote_dcp_size > 1 and any(
+            sharded
+            and nixl_agent_meta.block_size
+            * nixl_agent_meta.physical_blocks_per_group[remote_group]
+            != remote_interleave
+            for _, remote_group, sharded in paired
+        ):
+            raise NotImplementedError(
+                "DCP pulls between peers of different DCP sizes or block sizes "
+                "require the remote's interleave to be its logical block, got "
+                f"{remote_interleave}: {hint}."
+            )
+        if (
+            worker.dcp_size > 1
+            and remote_dcp_size > 1
+            and max(interleave, remote_interleave)
+            % min(interleave, remote_interleave)
+        ):
+            raise NotImplementedError(
+                "DCP pulls require interleaves that divide one another: local "
+                f"{interleave}, remote {remote_interleave}."
+            )
+    if worker.dcp_size > 1 and remote_dcp_size > 1:
+        for group, remote_group, sharded in paired:
+            if group.dcp_sharded != sharded:
+                raise NotImplementedError(
+                    "P and D shard the cache group of "
+                    f"{group.layer_names[0]!r} differently across DCP; run the "
+                    "draft at the same draft_decode_context_parallel_size on "
+                    "both sides."
+                )

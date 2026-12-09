@@ -71,8 +71,10 @@ HB_NOTIF_PREFIX = "HB:"
 #      physical_blocks_per_group, and layer_num_kv_heads with each layer's
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
+#  20: Advertise cp_kv_cache_interleave_size and each cache group's
+#      dcp_sharded for pulls between different DCP sizes and block sizes
 #
-NIXL_CONNECTOR_VERSION: int = 19
+NIXL_CONNECTOR_VERSION: int = 20
 
 
 @dataclass(slots=True)
@@ -102,6 +104,11 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # Tokens of a request a DCP rank holds in a row; 0 without DCP or when not
+    # advertised, taken as the logical block.
+    cp_kv_cache_interleave_size: int = 0
+    # Whether DCP shards each cache group's token positions, in group order.
+    group_dcp_sharded: list[bool] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -297,7 +304,8 @@ class ReqMeta:
     # and expects it in finished_recving; notify-only recvs must not be reported.
     awaiting_kvs: bool = False
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
-    # group a pull covers. None derives it from the block counts.
+    # group a pull covers, set by pulls that pair blocks by position. None
+    # derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
 
 

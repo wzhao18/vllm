@@ -8,7 +8,10 @@ from typing import Any
 
 import zmq
 
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import TransferId
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlAgentMetadata,
+    TransferId,
+)
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.kv_cache_interface import (
@@ -68,6 +71,14 @@ def get_dcp_replicated_group_ids(groups: Sequence[KVCacheGroup]) -> set[int]:
         if issubclass(get_representative_spec_type(group), MLAAttentionSpec)
         and not group.dcp_sharded
     }
+
+
+def remote_cp_interleave(meta: NixlAgentMetadata) -> int:
+    """Tokens of a request a remote DCP rank holds in a row: its advertised
+    interleave, else its logical block (which a block split leaves alone)."""
+    return meta.cp_kv_cache_interleave_size or meta.block_size * max(
+        meta.physical_blocks_per_group, default=1
+    )
 
 
 def _is_attention_spec(spec_type: type[KVCacheSpec]) -> bool:

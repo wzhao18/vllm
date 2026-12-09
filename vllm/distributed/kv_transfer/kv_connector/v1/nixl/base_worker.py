@@ -28,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
     EngineTransferInfo,
+    SerializedLayerMetaTensors,
     TransferTopology,
     byte_view,
     check_compressed_kernel_split,
@@ -69,6 +70,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     get_dcp_replicated_group_ids,
     get_representative_spec_type,
     kv_lease_extension,
+    remote_cp_interleave,
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
@@ -195,6 +197,9 @@ class _RemoteStage:
     # Local desc list covering this stage's byte ranges (shared via
     # `_local_desc_lists` when another stage moves the same ranges).
     local_descs: _LocalDescs | None = None
+    # Local attention cache groups that DCP shares out on neither side, which
+    # pair by TP alone; None: the DCP-replicated groups.
+    dcp_whole_groups: frozenset[int] | None = None
 
 
 class NixlBaseConnectorWorker:
@@ -260,6 +265,61 @@ class NixlBaseConnectorWorker:
         block = torch.empty_permuted(shape, layout, dtype=torch.int8, device="meta")
         return block.as_strided(shape, (block_len, *block.stride()[1:]))
 
+    def _dcp_shares_out(
+        self,
+        spec: KVCacheSpec,
+        remote_dcp_sharded: bool | None,
+        remote_dcp_size: int,
+    ) -> bool:
+        """Whether DCP shares out a request's blocks of this attention cache on
+        either side, given whether the remote's DCP shards it (None: as here).
+        Otherwise both hold it whole, and it pairs by TP alone, from the last
+        token."""
+        if not isinstance(spec, AttentionSpec):
+            return False
+        assert self.transfer_topo is not None
+        if remote_dcp_sharded is None:
+            remote_dcp_sharded = spec.dcp_sharded
+        return (self.transfer_topo.dcp_size > 1 and spec.dcp_sharded) or (
+            remote_dcp_size > 1 and remote_dcp_sharded
+        )
+
+    @staticmethod
+    def _remote_dcp_sharded(
+        nixl_agent_meta: NixlAgentMetadata, layer_name: str
+    ) -> bool | None:
+        """Whether the remote's DCP shards a layer's cache group, if it says."""
+        group = nixl_agent_meta.layer_group_ids.get(layer_name)
+        if group is None or group >= len(nixl_agent_meta.group_dcp_sharded):
+            return None
+        return nixl_agent_meta.group_dcp_sharded[group]
+
+    def _token_run_lens(
+        self,
+        region_members: Sequence[Sequence[str]],
+        block_lens: Sequence[int],
+        views_by_layer: dict[str, SerializedLayerMetaTensors],
+        split: int = 1,
+    ) -> list[int]:
+        """Per region, the bytes of a block holding its tokens in a row: the
+        block, unless an attention block keeps several heads apart (HND),
+        each a run of its tokens. A block moved as `n` units of fewer tokens
+        moves `1 / n` of each run, `run_len // n` bytes apart. The views of
+        blocks split `split` ways (`_split_remote_blocks`) are of a unit."""
+        run_lens = list(block_lens)
+        for region, names in enumerate(region_members):
+            if region >= len(run_lens) or not isinstance(
+                self._layer_specs.get(names[0]), AttentionSpec
+            ):
+                continue
+            for _, (_, heads, tokens, _), (_, head_stride, token_stride, _) in (
+                views_by_layer.get(names[0], {}).values()
+            ):
+                if heads > 1 and head_stride >= token_stride * tokens:
+                    run_lens[region] = token_stride * tokens * split
+                    break
+        return run_lens
+
     def _tp_byte_ranges(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -307,16 +367,31 @@ class NixlBaseConnectorWorker:
                         f"Sending {name!r} to a remote of another KV cache "
                         "layout or block size is not supported."
                     )
-                if not contiguous:
+                if (
+                    self.use_mla
+                    and layout == self.transfer_kv_cache_layout
+                    and all(view.dim() == 4 for view in views.values())
+                ):
+                    # An MLA model's blocks are not reordered after the
+                    # transfer: a remote block lands in place, as the first
+                    # tokens of each head of a unit of ours.
+                    views = {
+                        component: view.narrow(
+                            _LAYER_DIM_N, 0, view.shape[_LAYER_DIM_N] // ratio
+                        )
+                        for component, view in views.items()
+                    }
+                elif not contiguous:
                     raise NotImplementedError(
                         f"The blocks of {name!r} are not contiguous, so the "
                         "remote's cannot land in them: use the same KV cache "
                         "layout and block size on both sides."
                     )
-                order = KVCacheLayout[layout].layer_view_order
-                views = spec.slice_for_tp_transfer(
-                    self._transfer_block(spec, group, block_len, order, ratio)
-                )
+                else:
+                    order = KVCacheLayout[layout].layer_view_order
+                    views = spec.slice_for_tp_transfer(
+                        self._transfer_block(spec, group, block_len, order, ratio)
+                    )
             # Both sides lay out every block alike: pair the first of each.
             views = {component: view[:1] for component, view in views.items()}
             remote_views = {
@@ -325,11 +400,15 @@ class NixlBaseConnectorWorker:
 
             # TP: pair our shards with those of the remote. DCP shares out a
             # request's blocks among ranks that hold the same shards, so a
-            # sender's ranks count by DCP group. It leaves recurrent state
-            # alone.
+            # sender's ranks count by DCP group. It leaves alone recurrent
+            # state and the caches both sides hold whole.
             dcp_size, remote_dcp = (
                 (topo.dcp_size, remote_dcp_size)
-                if isinstance(spec, AttentionSpec)
+                if self._dcp_shares_out(
+                    spec,
+                    self._remote_dcp_sharded(nixl_agent_meta, name),
+                    remote_dcp_size,
+                )
                 else (1, 1)
             )
             if not receiving and dcp_size != remote_dcp:
@@ -351,11 +430,12 @@ class NixlBaseConnectorWorker:
             )
             # DCP: of a paired group, the ranks that hold blocks of a request
             # in common with this rank.
+            remote_interleave = remote_cp_interleave(nixl_agent_meta)
             pairs_by_rank = {
                 rank: pairs_by_group[rank // remote_group_size]
                 for rank in range(remote_tp_size)
                 if rank // remote_group_size in pairs_by_group
-                and topo.shares_blocks(rank, remote_dcp)
+                and topo.shares_blocks(rank, remote_dcp, remote_interleave)
             }
 
             # Bytes: the runs of each pair that are contiguous on both sides,
@@ -387,9 +467,10 @@ class NixlBaseConnectorWorker:
         block_size_ratio)` byte range of a region's blocks, the first desc id
         of each, and the region of each desc row.
 
-        `regions[i]` is `(base_addr, block_len, block_stride, num_blocks)`; a
+        `regions[i]` is `(base_addr, run_len, block_stride, num_blocks)`; a
         range moves `num_bytes` from `offset` of each of the
-        `block_size_ratio` units of every block.
+        `block_size_ratio` units of every block, `run_len // block_size_ratio`
+        bytes apart (`_token_run_lens`).
         """
         starts: dict[tuple[int, int, int, int], int] = {}
         parts = [np.empty((0, 5), dtype=np.uint64)]
@@ -399,11 +480,11 @@ class NixlBaseConnectorWorker:
             if byte_range in starts:
                 continue
             region, offset, num_bytes, ratio = byte_range
-            base_addr, block_len, stride, num_blocks = regions[region]
+            base_addr, run_len, stride, num_blocks = regions[region]
             descs = cls._block_strided_descs(
                 base_addr + offset,
                 num_bytes,
-                block_len // ratio,
+                run_len // ratio,
                 stride,
                 num_blocks,
                 ratio,
@@ -1082,9 +1163,6 @@ class NixlBaseConnectorWorker:
         # local rank will read from. Note that With homogeneous TP,
         # this happens to be the same single rank_i.
         assert self.transfer_topo is not None
-        p_remote_ranks = self.transfer_topo.handshake_target_ranks(
-            remote_tp_size, remote_dcp_size
-        )
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
@@ -1094,9 +1172,10 @@ class NixlBaseConnectorWorker:
         best_offset: float | None = None
 
         with zmq_ctx(zmq.REQ, path) as sock:
-            for remote_pp_rank, remote_rank in itertools.product(
-                range(remote_pp_size), p_remote_ranks
-            ):
+
+            def fetch(remote_pp_rank: int, remote_rank: int) -> NixlAgentMetadata:
+                """Query and check the metadata of a remote rank."""
+                nonlocal best_rtt, best_offset
                 logger.debug(
                     "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
                     path,
@@ -1133,10 +1212,9 @@ class NixlBaseConnectorWorker:
                         f"an incompatibility between connector version. Error: {e}"
                     ) from e
 
-                got_metadata_time = time.perf_counter()
                 logger.debug(
                     "NIXL handshake: get metadata took: %s",
-                    got_metadata_time - start_time,
+                    time.perf_counter() - start_time,
                 )
 
                 # Check compatibility hash BEFORE decoding agent metadata
@@ -1186,6 +1264,26 @@ class NixlBaseConnectorWorker:
                         f"Expected {expected_engine_id},"
                         f"received {metadata.engine_id}."
                     )
+                return metadata
+
+            # Which remote ranks hold a token of ours depends on the remote's
+            # interleave: under DCP, learn it from its first rank.
+            probed: dict[tuple[int, int], NixlAgentMetadata] = {}
+            probe = None
+            if self._TRANSFER_MODE == "pull" and (
+                self.dcp_size > 1 or remote_dcp_size > 1
+            ):
+                probe = probed[(0, 0)] = fetch(0, 0)
+            p_remote_ranks = self._handshake_target_ranks(
+                remote_tp_size, remote_dcp_size, probe
+            )
+            for remote_pp_rank, remote_rank in itertools.product(
+                range(remote_pp_size), p_remote_ranks
+            ):
+                metadata = probed.pop((remote_pp_rank, remote_rank), None) or fetch(
+                    remote_pp_rank, remote_rank
+                )
+                got_metadata_time = time.perf_counter()
 
                 # Register Remote agent.
                 if notif_agents_only:
@@ -1212,6 +1310,21 @@ class NixlBaseConnectorWorker:
 
         assert best_offset is not None
         return remote_rank_to_agent_name, best_offset
+
+    def _handshake_target_ranks(
+        self,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        nixl_agent_meta: NixlAgentMetadata | None = None,
+    ) -> list[int]:
+        """The remote ranks to handshake with, given a remote rank's metadata
+        for the remote's interleave (without it, the remote's is ours)."""
+        assert self.transfer_topo is not None
+        return self.transfer_topo.handshake_target_ranks(
+            remote_tp_size,
+            remote_dcp_size,
+            remote_cp_interleave(nixl_agent_meta) if nixl_agent_meta else None,
+        )
 
     def _add_notif_only_remote_agent(
         self,
@@ -1498,6 +1611,15 @@ class NixlBaseConnectorWorker:
             if not self._has_mamba
             else None,
             is_mamba=self._has_mamba,
+            cp_interleave=self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+            if self.dcp_size > 1
+            else None,
+            has_tp_only_shards=self._has_mamba
+            or any(
+                isinstance(group.distinct_specs[0], AttentionSpec)
+                and not group.dcp_sharded
+                for group in self.kv_cache_config.transfer_groups
+            ),
         )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config,
@@ -1738,6 +1860,14 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
+            cp_kv_cache_interleave_size=(
+                self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+                if self.dcp_size > 1
+                else 0
+            ),
+            group_dcp_sharded=[
+                group.dcp_sharded for group in self.kv_cache_config.transfer_groups
+            ],
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -1827,10 +1957,30 @@ class NixlBaseConnectorWorker:
         block)."""
         pairs = stage.pairs
         remote_split = self._remote_block_splits.get(nixl_agent_meta.engine_id, 1)
+        # A block moved as several units moves a unit of each of its runs of
+        # tokens. Only MLA models land the remote's blocks in place.
+        run_lens = self.block_len_per_layer
+        if block_size_ratio > 1 and self.use_mla:
+            run_lens = self._token_run_lens(
+                self.region_members,
+                run_lens,
+                {
+                    name: serialize_layer_meta_tensors(views)
+                    for name, (views, _) in self._layer_views.items()
+                },
+            )
+        remote_run_lens = nixl_agent_meta.block_lens
+        if remote_split > 1:
+            remote_run_lens = self._token_run_lens(
+                nixl_agent_meta.region_members,
+                remote_run_lens,
+                nixl_agent_meta.layer_meta_tensors,
+                remote_split,
+            )
         local_regions = list(
             zip(
                 self.kv_caches_base_addr[self.engine_id][self.tp_rank],
-                self.block_len_per_layer,
+                run_lens,
                 self.block_stride_per_layer,
                 self.region_num_blocks,
             )
@@ -1839,7 +1989,7 @@ class NixlBaseConnectorWorker:
         remote_regions = list(
             zip(
                 nixl_agent_meta.kv_caches_base_addr,
-                nixl_agent_meta.block_lens,
+                remote_run_lens,
                 nixl_agent_meta.block_strides,
                 stage.region_num_blocks,
             )
@@ -1983,6 +2133,11 @@ class NixlBaseConnectorWorker:
             if not all(
                 _is_ssm_spec(self._group_spec_types[group_by_layer[n]]) for n in names
             )
+        ) or any(
+            tokens % split
+            for name, views in meta.layer_meta_tensors.items()
+            if not isinstance(self._layer_specs.get(name), MambaSpec)
+            for _, (_, _, tokens, _), _ in views.values()
         ):
             logger.warning(
                 "Not pairing remote %d-token blocks with local %d-token blocks: "
@@ -2005,20 +2160,23 @@ class NixlBaseConnectorWorker:
             num * (1 if _is_ssm_spec(self._group_spec_types[group]) else split)
             for group, num in enumerate(meta.physical_blocks_per_group)
         ]
-        # An MLA block has one head, so a cut in its tokens is contiguous.
+        # A unit is a cut in the tokens of a block: an MLA block has one head,
+        # so the cut is contiguous. A block keeping several heads apart (HND)
+        # holds the unit's tokens in each head, a run of `token_stride *
+        # tokens // split` bytes into it (`_token_run_lens`).
+        def split_view(offset, shape, strides):
+            blocks, heads, tokens, channels = shape
+            stride, *inner = strides
+            shape = (blocks, heads, tokens // split, channels)
+            head_stride, token_stride, _ = inner
+            if heads > 1 and head_stride >= token_stride * tokens:
+                return offset, shape, (token_stride * tokens // split, *inner)
+            return offset // split, shape, (stride // split, *inner)
+
         for name, views in meta.layer_meta_tensors.items():
             if not isinstance(self._layer_specs.get(name), MambaSpec):
                 meta.layer_meta_tensors[name] = {
-                    component: (
-                        offset // split,
-                        (blocks, heads, tokens // split, channels),
-                        (stride // split, *strides),
-                    )
-                    for component, (
-                        offset,
-                        (blocks, heads, tokens, channels),
-                        (stride, *strides),
-                    ) in views.items()
+                    component: split_view(*view) for component, view in views.items()
                 }
         self._remote_block_splits[meta.engine_id] = split
 
@@ -2126,6 +2284,20 @@ class NixlBaseConnectorWorker:
         stage = self._add_remote_stage(
             nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
         )
+        # Attention groups that both sides hold whole pair by TP alone.
+        groups = self.kv_cache_config.transfer_groups
+        stage.dcp_whole_groups = frozenset(
+            group
+            for group, remote_group in enumerate(remote_group_ids)
+            if isinstance(groups[group].distinct_specs[0], AttentionSpec)
+            and not self._dcp_shares_out(
+                groups[group].distinct_specs[0],
+                nixl_agent_meta.group_dcp_sharded[remote_group]
+                if remote_group < len(nixl_agent_meta.group_dcp_sharded)
+                else None,
+                remote_dcp_size,
+            )
+        )
 
         ### Register remote engine in TransferTopology (idempotent).
         transfer_info = EngineTransferInfo(
@@ -2136,6 +2308,7 @@ class NixlBaseConnectorWorker:
                 nixl_agent_meta.physical_blocks_per_group, default=1
             ),
             remote_dcp_size=remote_dcp_size,
+            remote_cp_interleave=remote_cp_interleave(nixl_agent_meta),
         )
         # This list is indexed by *remote* group: readers zip it positionally
         # against the remote's block ids, so it must never be rewritten in
@@ -2192,6 +2365,21 @@ class NixlBaseConnectorWorker:
             for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
                 source_ranks[group].update(ranges_by_rank)
             self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
+            sources = set().union(*source_ranks)
+            if (
+                sources
+                and self._TRANSFER_MODE == "pull"
+                and (transfer_topo.dcp_size > 1 or remote_dcp_size > 1)
+            ):
+                targets = self._handshake_target_ranks(
+                    remote_tp_size, remote_dcp_size, nixl_agent_meta
+                )
+                if missed := sources - set(targets):
+                    raise RuntimeError(
+                        f"Remote ranks {sorted(missed)} of engine {engine_id} hold "
+                        "KV this rank reads but are not among the ranks it "
+                        f"handshakes with ({targets})."
+                    )
         self._prep_descs(
             nixl_agent_meta,
             remote_tp_rank,
@@ -2546,7 +2734,12 @@ class NixlBaseConnectorWorker:
                 remote_info.remote_physical_blocks_per_logical
                 != self._physical_blocks_per_logical_kv_block
             )
-            if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
+            if (
+                block_size_ratio > 1
+                or self.enable_permute_local_kv
+                or hetero_ppl
+                or meta.covered_sub_blocks is not None
+            ):
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
                 for g, local_group in enumerate(meta.local_physical_block_ids):
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
@@ -2900,9 +3093,11 @@ class NixlBaseConnectorWorker:
         Given `num_tokens`, the transfer blocks allocated past it stay
         behind.
 
-        Returns the paired lists and the range they cover of our transfer
-        blocks that the remote rank should hold, which starts past 0 when it
-        lacks some.
+        Returns the paired lists and the range of our transfer blocks the
+        transfer covers. Counted from the last token, that is of those the
+        remote rank should hold, and starts past 0 when it lacks some. By
+        position, it is those the remote side as a whole holds: every remote
+        rank lists as many blocks, from the first of the request.
         """
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(engine_id)
@@ -2939,7 +3134,7 @@ class NixlBaseConnectorWorker:
                 dcp_rank=remote_dcp_rank,
             )
         # Ours that the remote rank holds too, and its own, within the request.
-        wanted = positions // per_block % remote_dcp_size == remote_dcp_rank
+        wanted = positions // remote_per_block % remote_dcp_size == remote_dcp_rank
         available = np.ones(len(remote), dtype=bool)
         if end is not None:
             wanted &= positions < end
@@ -2949,10 +3144,16 @@ class NixlBaseConnectorWorker:
             positions[wanted], remote_positions[available], return_indices=True
         )
         num_wanted = int(wanted.sum())
+        covered = range(num_wanted - len(ours), num_wanted)
+        if num_computed_blocks is not None:
+            num_remote = len(remote) * remote_dcp_size
+            if end is not None:
+                num_remote = min(num_remote, end)
+            covered = range(int(np.searchsorted(positions, num_remote)))
         return (
             local[wanted][ours].tolist(),
             remote[available][theirs].tolist(),
-            range(num_wanted - len(ours), num_wanted),
+            covered,
         )
 
     @staticmethod
