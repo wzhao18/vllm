@@ -165,9 +165,9 @@ class KimiK3IndexerCache(DeepseekV32IndexerCache):
         return KimiK3IndexerBackend
 
 
-# Block sizes stay divisible across power-of-two TP sizes up to 64, so P/D can
-# pair blocks of different TP sizes.
-_PD_REFERENCE_TP = 64
+# Block sizes stay divisible across TP sizes up to this one, so P/D can pair
+# blocks of different TP sizes.
+_PD_REFERENCE_TP = 16
 
 
 def dense_mla_draft_bytes_per_token(vllm_config: VllmConfig) -> int:

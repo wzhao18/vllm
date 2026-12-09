@@ -216,18 +216,16 @@ def test_packed_dsa_block_fits_kda_states_tightly_and_pairs_across_tp(
 ):
     """Spec decoding grows the KDA conv state just past a 1024-token row; the
     block must grow by a little, not double (half the KDA row left empty),
-    while the block sizes of different TP sizes stay divisible for P/D. K3.1's
-    96 KDA heads shard up to TP32."""
+    while the block sizes of different TP sizes stay divisible for P/D."""
     row_bytes_per_token = len(K31_DSA_LAYERS) * (MLA_BYTES + INDEX_BYTES)
     block_sizes = {}
-    for tp in (1, 2, 4, 8, 16, 32):
+    for tp in (1, 2, 4, 8, 16):
         state = _kda_state(tp, num_spec).page_size_bytes
         block_size = _packed_block_size(monkeypatch, tp, state)
-        # 69 KDA states in 3 groups of 23, each filling most of a block row;
-        # rounding the block at TP64 can leave about a third of it empty.
-        assert 23 * state <= block_size * row_bytes_per_token < 23 * state / 0.64
+        # 69 KDA states in 3 groups of 23, each filling most of a block row.
+        assert 23 * state <= block_size * row_bytes_per_token < 23 * state / 0.85
         block_sizes[tp] = block_size
-    assert all(block_sizes[tp] == block_sizes[32] * 32 // tp for tp in block_sizes)
+    assert all(block_sizes[tp] == block_sizes[16] * 16 // tp for tp in block_sizes)
 
 
 def test_packed_dsa_block_counts_a_dense_mla_draft_in_the_row(monkeypatch):
