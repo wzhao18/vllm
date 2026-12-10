@@ -619,6 +619,7 @@ def test_pair_blocks_matches_global_dcp_positions(
     worker.transfer_topo = MagicMock()
     worker.transfer_topo.block_size_ratio.return_value = 1
     worker.transfer_topo.get_engine_info.return_value.remote_dcp_size = remote_dcp_size
+    worker.transfer_topo.get_engine_info.return_value.dcp_unit_splits = ()
 
     actual_local, actual_remote, _ = worker._pair_blocks(
         "remote",

@@ -2080,6 +2080,8 @@ class NixlBaseConnectorWorker:
         Two sides that lay out a request alike pair rank to rank and block to
         block, as does a push.
         """
+        if self._TRANSFER_MODE != "pull" or max(self.dcp_size, remote_dcp_size) == 1:
+            return ()
         assert self.transfer_topo is not None
         remote_per_logical = max(meta.physical_blocks_per_group, default=1)
         local = (
@@ -2094,11 +2096,7 @@ class NixlBaseConnectorWorker:
             meta.block_size,
             remote_per_logical,
         )
-        if (
-            self._TRANSFER_MODE != "pull"
-            or max(self.dcp_size, remote_dcp_size) == 1
-            or local == remote
-        ):
+        if local == remote:
             return ()
         # Chunks must not straddle blocks, as `VllmConfig.validate_block_size`
         # requires of ours.
@@ -2109,7 +2107,7 @@ class NixlBaseConnectorWorker:
                 f"{remote_cp_interleave_size} does not divide its logical "
                 f"block size {remote_block}."
             )
-        chunks = [interleave for dcp, interleave, *_ in (local, remote) if dcp > 1]
+        chunks = tuple(interleave for dcp, interleave, *_ in (local, remote) if dcp > 1)
         unit = math.gcd(meta.block_size, *chunks)
         split = meta.block_size // unit
         remote_whole = set(meta.dcp_replicated_groups)
@@ -2142,15 +2140,27 @@ class NixlBaseConnectorWorker:
             if splits[group_by_layer[name]] == 1 or name not in meta.layer_meta_tensors:
                 continue
             remote_views = deserialize_layer_meta_tensors(meta.layer_meta_tensors[name])
-            if (
-                getattr(self._layer_specs[name], "cache_role", None)
-                is SparseCacheRole.INDEXER
-            ):
-                raise NotImplementedError(
-                    f"Pulling {name!r} in {unit}-token units of DCP chunks: an "
-                    "indexer block holds its scales apart from its values, so "
-                    f"a unit is two runs of bytes; {hint}."
-                )
+            spec = self._layer_specs[name]
+            if getattr(spec, "cache_role", None) is SparseCacheRole.INDEXER:
+                # An indexer kernel page holds its values, then their scales:
+                # a unit of whole pages is still one run of bytes.
+                (layer,) = get_layers_from_vllm_config(
+                    self.vllm_config, cast(type[Any], AttentionLayerBase), [name]
+                ).values()
+                pages = [
+                    size
+                    for size in layer.get_attn_backend().get_supported_kernel_block_sizes(
+                        spec
+                    )
+                    if isinstance(size, int)
+                ]
+                if not pages or unit % min(pages):
+                    raise NotImplementedError(
+                        f"Pulling {name!r} in {unit}-token units of DCP chunks: "
+                        "an indexer page holds its scales apart from its values, "
+                        f"so a unit must be whole pages; {hint}."
+                    )
+                continue
             if not token_major(
                 self._layer_views[name][0], self.block_len_per_layer[region]
             ) or not token_major(remote_views, remote_block_lens[name]):
