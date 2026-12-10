@@ -324,6 +324,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # the request (`_pair_blocks`).
             transfer_group_ids = self.kv_cache_config.transfer_group_ids
             covered = [range(0)] * num_groups
+            # The blocks past the last token are only left out when the
+            # receive post-process zeroes them, which peers of the same DCP
+            # size, interleave and block size skip: they pair one to one.
+            clipped = (
+                not dcp_active
+                or different_block_sizes
+                or self.dcp_size != remote_info.remote_dcp_size
+                or self.transfer_topo.interleave != remote_info.remote_cp_interleave
+            )
+            num_tokens = meta.remote.num_tokens if clipped else None
 
             def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
                 """Our blocks of a cache group and the remote rank's blocks
@@ -353,9 +363,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     f"prefill sent {len(remote)}"
                 )
                 # DCP shares out a request's blocks from its first, so the
-                # blocks in our prefix cache have to be counted. Otherwise the
-                # blocks past the last token are left out, and the receive
-                # post-process zeroes them.
+                # blocks in our prefix cache have to be counted.
                 counts_from_first_token = dcp_active and not replicated
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
@@ -369,9 +377,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         if counts_from_first_token
                         else None
                     ),
-                    num_tokens=(
-                        None if counts_from_first_token else meta.remote.num_tokens
-                    ),
+                    num_tokens=num_tokens,
                 )
                 # A group held whole is read whole, but for the blocks of a
                 # sliding window before the remote's window starts. Otherwise
@@ -392,21 +398,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 blocks = [blocks_read_from(rank, group) for group in range(num_groups)]
                 local_ids: BlockIds = [local for local, _ in blocks]
                 remote_ids: BlockIds = [remote for _, remote in blocks]
-                if not dcp_active:
-                    # Attention blocks are paired already; this pairs the state
-                    # blocks.
-                    local_ids, remote_ids = self._apply_prefix_caching(
-                        decode_block_ids=local_ids,
-                        prefill_block_ids=remote_ids,
-                        decode_physical_per_logical=(
-                            self._physical_blocks_per_logical_kv_block
-                        ),
-                        prefill_physical_per_logical=(
-                            remote_info.remote_physical_blocks_per_logical
-                        ),
-                    )
+                # Attention blocks are paired already; this pairs the state
+                # blocks, which DCP leaves alone.
+                local_ids, remote_ids = self._apply_prefix_caching(
+                    decode_block_ids=local_ids,
+                    prefill_block_ids=remote_ids,
+                    decode_physical_per_logical=(
+                        self._physical_blocks_per_logical_kv_block
+                    ),
+                    prefill_physical_per_logical=(
+                        remote_info.remote_physical_blocks_per_logical
+                    ),
+                )
                 reads[rank] = (local_ids, remote_ids)
-            meta.covered_sub_blocks = covered
+            if clipped:
+                meta.covered_sub_blocks = covered
 
         # D may have to perform multiple reads from different remote ranks.
         for rank, (local_ids, remote_ids) in reads.items():

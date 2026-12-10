@@ -312,9 +312,13 @@ class NixlBaseConnectorWorker:
                 self._layer_specs.get(names[0]), AttentionSpec
             ):
                 continue
-            for _, (_, heads, tokens, _), (_, head_stride, token_stride, _) in (
-                views_by_layer.get(names[0], {}).values()
-            ):
+            for _, shape, strides in views_by_layer.get(names[0], {}).values():
+                # Only `[B, H, N, C]` views, as in `_tp_byte_ranges`; head slot
+                # views (`[B, H, N, slots, C]`) keep the block.
+                if len(shape) != 4:
+                    continue
+                _, heads, tokens, _ = shape
+                _, head_stride, token_stride, _ = strides
                 if heads > 1 and head_stride >= token_stride * tokens:
                     run_lens[region] = token_stride * tokens * split
                     break
@@ -1266,17 +1270,22 @@ class NixlBaseConnectorWorker:
                     )
                 return metadata
 
-            # Which remote ranks hold a token of ours depends on the remote's
-            # interleave: under DCP, learn it from its first rank.
+            p_remote_ranks = self._handshake_target_ranks(
+                remote_tp_size, remote_dcp_size
+            )
+            # Under DCP, which remote ranks hold a token of ours depends on the
+            # remote's interleave, taken as ours until a remote rank tells it.
+            # Ask the first target first: another round trip is only needed
+            # when the targets change without it.
             probed: dict[tuple[int, int], NixlAgentMetadata] = {}
-            probe = None
             if self._TRANSFER_MODE == "pull" and (
                 self.dcp_size > 1 or remote_dcp_size > 1
             ):
-                probe = probed[(0, 0)] = fetch(0, 0)
-            p_remote_ranks = self._handshake_target_ranks(
-                remote_tp_size, remote_dcp_size, probe
-            )
+                first = (0, p_remote_ranks[0])
+                probed[first] = fetch(*first)
+                p_remote_ranks = self._handshake_target_ranks(
+                    remote_tp_size, remote_dcp_size, probed[first]
+                )
             for remote_pp_rank, remote_rank in itertools.product(
                 range(remote_pp_size), p_remote_ranks
             ):

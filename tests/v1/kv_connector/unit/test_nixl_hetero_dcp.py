@@ -9,6 +9,8 @@ Each DCP rank holds whole logical blocks of a request (the interleave is the
 logical block), so the two sides own tokens in chunks of different sizes."""
 
 import functools
+import math
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -44,7 +46,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
 )
-from vllm.models.kimi_k3.common import dsa_cache
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -57,25 +58,27 @@ from vllm.v1.kv_cache_interface import (
 )
 
 _ENGINE = "remote-engine"
-# Block sizes are a multiple of 64 tokens scaled by REF / TP, as the model's.
+# Block sizes are 64 tokens at TP16, scaled by 16 / TP, so those of the
+# power-of-two TP sizes up to 16 divide one another.
 _ALIGNMENT = 64
+_REFERENCE_TP = 16
 _KDA_HEADS = 16
 _DRAFT_HEADS = 4
-_WINDOW = 3 * 64 + 5
+# Prompts shorter than a block and crossing block and DCP-chunk boundaries.
+_NUM_TOKENS = (100, 8391)
+# Draft windows within a few blocks and across many.
+_WINDOWS = (3 * 64 + 5, 32 * 64 + 5)
+# Past the bytes a side holds of the prompt.
+_NO_LIMIT = 1 << 40
 
 
 def _block_size(tp: int) -> int:
-    return _ALIGNMENT * dsa_cache._PD_REFERENCE_TP // tp
+    return _ALIGNMENT * _REFERENCE_TP // tp
 
 
 def _interleave(tp: int, dcp: int) -> int | None:
     """The interleave NIXL resolves for DCP: the logical block."""
     return _block_size(tp) if dcp > 1 else None
-
-
-def _num_tokens() -> int:
-    """A prompt crossing block and DCP-chunk boundaries on every side."""
-    return 2 * _ALIGNMENT * dsa_cache._PD_REFERENCE_TP + 3 * 64 + 7
 
 
 def _kda_spec(tp: int, block_size: int) -> MambaSpec:
@@ -110,6 +113,19 @@ def _draft_head(tp: int, rank: int, head: int) -> int:
     if tp <= _DRAFT_HEADS:
         return rank * (_DRAFT_HEADS // tp) + head
     return rank * _DRAFT_HEADS // tp
+
+
+def _draft_sources(p_tp: int, d_tp: int, rank: int) -> set[int]:
+    """The prefill ranks a decode rank reads its draft heads from: of the
+    copies of each head, the one at the decode rank's place among its own."""
+    p_copies = max(1, p_tp // _DRAFT_HEADS)
+    d_copies = max(1, d_tp // _DRAFT_HEADS)
+    copy = rank % d_copies
+    return {
+        _draft_head(d_tp, rank, head) * p_tp // _DRAFT_HEADS
+        + copy * p_copies // d_copies
+        for head in range(max(1, _DRAFT_HEADS // d_tp))
+    }
 
 
 # ======================================================================
@@ -278,45 +294,67 @@ def test_t1_t2_targets_and_reader_counts(prefill, decode, reads):
         )
 
 
-_GRID = sorted(
-    {(tp, dcp) for tp in (1, 2, 4, 8, 16, 32, 64) for dcp in (1, max(1, tp // 2), tp)}
-)
+# Power-of-two TP sizes up to 16, whose block sizes nest.
+_GRID = [(tp, dcp) for tp in (1, 2, 4, 8, 16) for dcp in (1, 2, 4, 8, 16) if dcp <= tp]
+
+
+def _held(tp: int, dcp: int, rank: int, unit: int, period: int) -> set[tuple]:
+    """What a rank holds of a request, by brute force: the `unit`-token chunks
+    of one `period` that its DCP rank owns of the MLA cache (a block of
+    tokens to a DCP rank in turn), its heads of the recurrent state, and its
+    draft heads (a DCP rank holds the draft whole)."""
+    block = _block_size(tp)
+    held: set[tuple] = {
+        ("mla", token)
+        for token in range(0, period, unit)
+        if token // block % dcp == rank % dcp
+    }
+    heads = _KDA_HEADS // tp
+    held |= {("kda", head) for head in range(rank * heads, (rank + 1) * heads)}
+    held |= {
+        ("draft", _draft_head(tp, rank, head))
+        for head in range(max(1, _DRAFT_HEADS // tp))
+    }
+    return held
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("local", _GRID)
 @pytest.mark.parametrize("remote", _GRID)
-def test_targets_cover_sources_and_counts_match_readers(local, remote):
-    """A prefill rank frees a request's blocks once every decode rank that
-    handshook with it has notified it. Every prefill rank must hear from some
-    decode rank, each waits for the ranks handshaking with it whichever decode
-    rank counts them, and a decode rank reads only from ranks it handshook
-    with."""
+def test_targets_match_brute_force_owners(local, remote):
+    """Against owners enumerated token by token and head by head: a rank
+    handshakes with remote ranks that together hold all it holds, each of
+    them some of it. Every remote rank hears from some rank and waits for as
+    many as handshake with it, and a rank reads only from its targets."""
     (tp, dcp), (remote_tp, remote_dcp) = local, remote
-    interleave = _block_size(remote_tp)
-    sizes = (remote_tp, remote_dcp)
-    topologies = [_topology(rank, tp, dcp, _block_size(tp)) for rank in range(tp)]
-    targets = [
-        set(topo.handshake_target_ranks(*sizes, interleave)) for topo in topologies
+    block, remote_block = _block_size(tp), _block_size(remote_tp)
+    unit = math.gcd(block, remote_block)
+    period = math.lcm(block * dcp, remote_block * remote_dcp)
+    remote_held = [
+        _held(remote_tp, remote_dcp, rank, unit, period) for rank in range(remote_tp)
     ]
-    assert set().union(*targets) == set(range(remote_tp))
-    readers = Counter(rank for ranks in targets for rank in ranks)
-    checked = range(remote_tp)
-    if tp * remote_tp > 256:
-        checked = range(0, remote_tp, remote_tp // 4)
-    for rank in checked:
+    sizes = (remote_tp, remote_dcp)
+    topologies = [_topology(rank, tp, dcp, block) for rank in range(tp)]
+    readers: Counter[int] = Counter()
+    for rank, topo in enumerate(topologies):
+        held = _held(tp, dcp, rank, unit, period)
+        targets = topo.handshake_target_ranks(*sizes, remote_block)
+        missing = held - set().union(*(remote_held[target] for target in targets))
+        assert not missing, (rank, targets, sorted(missing)[:4])
+        idle = [target for target in targets if not held & remote_held[target]]
+        assert not idle, (rank, targets, idle)
+        readers.update(targets)
+        worker = _routing_worker(rank, tp, dcp)
+        assert set().union(*_sources(worker, *sizes)) <= set(targets)
+    assert set(readers) == set(range(remote_tp))
+    for remote_rank in range(remote_tp):
         for topo in (topologies[0], topologies[-1]):
             assert (
                 topo.dcp_consumer_count(
-                    *sizes, remote_rank=rank, remote_interleave=interleave
+                    *sizes, remote_rank=remote_rank, remote_interleave=remote_block
                 )
-                == readers[rank]
+                == readers[remote_rank]
             )
-    # Recurrent state shards by head up to TP16.
-    if max(tp, remote_tp) <= _KDA_HEADS:
-        for rank in range(tp):
-            worker = _routing_worker(rank, tp, dcp)
-            assert set().union(*_sources(worker, *sizes)) <= targets[rank]
 
 
 @pytest.mark.cpu_test
@@ -472,6 +510,9 @@ def test_split_keeps_head_runs():
         meta.region_members, meta.block_lens, meta.layer_meta_tensors, 4
     )
     assert run_lens == [16 * 8, 16 * 4]
+    # Head slot views (`[B, H, N, slots, C]`) keep the block.
+    slots = {"draft": {"": (0, (1, 4, 16, 2, 2), (1024, 64, 4, 2, 1))}}
+    assert worker._token_run_lens([["draft"]], [256], slots, 4) == [256]
 
 
 # ======================================================================
@@ -536,9 +577,13 @@ class _Side:
     dcp: int
     block_size: int
     engine_id: str
+    num_tokens: int
     dsa_ids: list[int]
     kda_id: int
     draft_ids: list[int]
+    # A block the request does not list on a prefill, for a second state block
+    # on a decode.
+    spare_id: int
     workers: dict[int, NixlConnectorWorker] = field(default_factory=dict)
     raws: dict[int, torch.Tensor] = field(default_factory=dict)
     caches: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
@@ -546,7 +591,7 @@ class _Side:
     def draft_positions(self) -> np.ndarray:
         """Where in the request the listed draft blocks sit: the last ones,
         covering the window."""
-        end = cdiv(_num_tokens(), self.block_size)
+        end = cdiv(self.num_tokens, self.block_size)
         return np.arange(end - len(self.draft_ids), end)
 
 
@@ -563,22 +608,40 @@ def _code(kind: int, layer: int, index: np.ndarray, channels: int) -> torch.Tens
     )
 
 
-def _dsa_pages(side: _Side, rank: int, kind: int, layer: int, num: int) -> torch.Tensor:
-    """The first `num` pages a DCP rank holds of a DSA layer: tokens past the
-    prompt are zero. The indexer keeps 64-token pages of values, then
-    scales."""
-    block_size, num_chunks = side.block_size, side.block_size // 64
+def _token_bytes(
+    kind: int,
+    layer: int,
+    index: np.ndarray,
+    tokens: np.ndarray,
+    channels: int,
+    num_tokens: int,
+    limit: int,
+    start: int = 0,
+) -> torch.Tensor:
+    """`[*index.shape, channels]` bytes, of each index at its token: its code
+    in the prompt, other nonzero bytes past it up to `limit` (what a block
+    holds past the prompt), and zero before `start` and from `limit`."""
+    tokens = torch.from_numpy(np.array(tokens, dtype=np.int64).reshape(-1, 1))
+    codes = torch.where(
+        tokens < num_tokens,
+        _code(kind, layer, index, channels),
+        _code(kind + 4, layer, index, channels),
+    )
+    codes = codes * ((tokens >= start) & (tokens < limit))
+    return codes.view(*np.shape(index), channels)
+
+
+def _dsa_pages(
+    side: _Side, rank: int, kind: int, layer: int, num: int, limit: int
+) -> torch.Tensor:
+    """The first `num` pages a DCP rank holds of a DSA layer, a block of
+    tokens of a DCP rank in turn."""
+    block_size = side.block_size
     blocks = np.arange(num).reshape(-1, 1) * side.dcp + rank % side.dcp
     tokens = blocks * block_size + np.arange(block_size).reshape(1, -1)
-    keep = torch.from_numpy(tokens < _num_tokens()).unsqueeze(-1)
-    if kind == _MLA_KIND:
-        codes = _code(kind, layer, tokens, 8).view(num, block_size, 8)
-        return (codes * keep).reshape(num, -1)
-    codes = (_code(kind, layer, tokens, 5).view(num, block_size, 5) * keep).view(
-        num, num_chunks, 64, 5
-    )
-    values = codes[..., :4].reshape(num, num_chunks, 256)
-    return torch.cat((values, codes[..., 4]), dim=-1).reshape(num, -1)
+    channels = 8 if kind == _MLA_KIND else 5
+    codes = _token_bytes(kind, layer, tokens, tokens, channels, side.num_tokens, limit)
+    return codes.reshape(num, block_size * channels)
 
 
 def _kda_page(side: _Side, rank: int, layer: int) -> torch.Tensor:
@@ -588,9 +651,9 @@ def _kda_page(side: _Side, rank: int, layer: int) -> torch.Tensor:
     )
 
 
-def _draft_pages(side: _Side, rank: int, start: int) -> torch.Tensor:
+def _draft_pages(side: _Side, rank: int, start: int, limit: int) -> torch.Tensor:
     """The listed draft pages of a rank, `[heads, tokens, K|V]` each, holding
-    the tokens from `start` to the end of the prompt."""
+    the tokens from `start`."""
     block_size = side.block_size
     heads = [
         _draft_head(side.tp, rank, head)
@@ -601,9 +664,11 @@ def _draft_pages(side: _Side, rank: int, start: int) -> torch.Tensor:
         block_size
     ).reshape(1, 1, -1)
     index = tokens * _DRAFT_HEADS + np.array(heads).reshape(1, -1, 1)
-    codes = _code(_DRAFT_KIND, 0, index, 4).view(*index.shape, 4)
-    keep = torch.from_numpy((tokens >= start) & (tokens < _num_tokens()))
-    return (codes * keep.unsqueeze(-1)).reshape(len(positions), -1)
+    tokens = np.broadcast_to(tokens, index.shape)
+    codes = _token_bytes(
+        _DRAFT_KIND, 0, index, tokens, 4, side.num_tokens, limit, start
+    )
+    return codes.reshape(len(positions), len(heads) * block_size * 4)
 
 
 def _pages(cache: torch.Tensor) -> torch.Tensor:
@@ -618,7 +683,7 @@ def _ids(ids: list[int]) -> torch.Tensor:
 @functools.cache
 def _vllm_config(tp: int, dcp: int, block_size: int) -> VllmConfig:
     config = create_vllm_config(
-        block_size=block_size, max_model_len=2 * _num_tokens(), kv_role="kv_both"
+        block_size=block_size, max_model_len=2 * max(_NUM_TOKENS), kv_role="kv_both"
     )
     config.cache_config.kv_cache_layout = "BLHNC"
     assert config.kv_transfer_config is not None
@@ -633,7 +698,12 @@ def _vllm_config(tp: int, dcp: int, block_size: int) -> VllmConfig:
 
 
 def _kv_cache(
-    tp: int, dcp: int, block_size: int, num_blocks: int, draft_sharded: bool | None
+    tp: int,
+    dcp: int,
+    block_size: int,
+    num_blocks: int,
+    draft_sharded: bool | None,
+    window: int,
 ) -> tuple[KVCacheConfig, torch.Tensor, dict[str, torch.Tensor]]:
     """A rank's KV cache config and caches: each block one row holding every
     layer's page, heads apart in the draft's (BLHNC)."""
@@ -645,7 +715,7 @@ def _kv_cache(
         max_tp_shards=1,
         is_index_group_leader=True,
     )
-    indexer = dsa_cache.SelfAddressedMLASpec(
+    indexer = MLAAttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=5,
@@ -668,7 +738,7 @@ def _kv_cache(
             ),
             make_kv_cache_group(
                 [_DRAFT],
-                SlidingWindowManager.layer_config(draft, sliding_window=_WINDOW),
+                SlidingWindowManager.layer_config(draft, sliding_window=window),
             ),
         ],
     )
@@ -733,28 +803,34 @@ def _build_side(
     ranks: list[int] | None = None,
     block_size: int | None = None,
     draft_sharded: bool | None = None,
+    num_tokens: int = _NUM_TOKENS[-1],
+    window: int = _WINDOWS[0],
 ) -> _Side:
     """The workers of one engine, with distinct block ids for the request in
-    a shuffled order: its DSA blocks, one state block, and the last blocks
-    of the prompt for the draft's window."""
+    an order of its own: its DSA blocks, one state block, and the last
+    blocks of the prompt for the draft's window."""
     block_size = block_size or _block_size(tp)
-    num_dsa = cdiv(_num_tokens(), block_size * dcp)
-    num_draft = cdiv(_WINDOW, block_size) + 1
+    num_dsa = cdiv(num_tokens, block_size * dcp)
+    num_draft = min(cdiv(window, block_size) + 1, cdiv(num_tokens, block_size))
     num_blocks = num_dsa + num_draft + 3
-    ids = np.random.default_rng(97 * tp + dcp).permutation(num_blocks).tolist()
+    # Seeded by engine, so two engines of the same shape list other blocks.
+    rng = np.random.default_rng(zlib.crc32(engine_id.encode()))
+    ids = rng.permutation(num_blocks).tolist()
     side = _Side(
         tp,
         dcp,
         block_size,
         engine_id,
+        num_tokens,
         dsa_ids=ids[:num_dsa],
         kda_id=ids[num_dsa],
         draft_ids=ids[num_dsa + 1 : num_dsa + 1 + num_draft],
+        spare_id=ids[num_dsa + 1 + num_draft],
     )
     vllm_config = _vllm_config(tp, dcp, block_size)
     for rank in range(tp) if ranks is None else ranks:
         kv_cache_config, raw, caches = _kv_cache(
-            tp, dcp, block_size, num_blocks, draft_sharded
+            tp, dcp, block_size, num_blocks, draft_sharded, window
         )
         side.workers[rank] = _worker(
             engine_id, rank, tp, vllm_config, kv_cache_config, caches
@@ -763,11 +839,22 @@ def _build_side(
     return side
 
 
+def _name(role: str, tp: int, dcp: int, num_tokens: int, window: int) -> str:
+    return f"{role}-tp{tp}-dcp{dcp}-n{num_tokens}-w{window}"
+
+
 @functools.cache
-def _prefill(tp: int, dcp: int) -> _Side:
+def _prefill(tp: int, dcp: int, num_tokens: int, window: int) -> _Side:
     """A prefill engine holding the request: every rank writes its own blocks,
-    and the rest of its caches is zero."""
-    side = _build_side(tp, dcp, f"P-tp{tp}-dcp{dcp}")
+    other nonzero bytes past the prompt, and the rest of its caches is
+    zero."""
+    side = _build_side(
+        tp,
+        dcp,
+        _name("P", tp, dcp, num_tokens, window),
+        num_tokens=num_tokens,
+        window=window,
+    )
     for rank, caches in side.caches.items():
         for layer in _DSA_LAYERS:
             for kind, name in (
@@ -775,19 +862,42 @@ def _prefill(tp: int, dcp: int) -> _Side:
                 (_INDEXER_KIND, _indexer_name(layer)),
             ):
                 _pages(caches[name])[_ids(side.dsa_ids)] = _dsa_pages(
-                    side, rank, kind, layer, len(side.dsa_ids)
+                    side, rank, kind, layer, len(side.dsa_ids), _NO_LIMIT
                 )
         for layer in _KDA_LAYERS:
             _pages(caches[_kda_name(layer)])[_ids([side.kda_id])] = _kda_page(
                 side, rank, layer
             )
-        _pages(caches[_DRAFT])[_ids(side.draft_ids)] = _draft_pages(side, rank, 0)
+        _pages(caches[_DRAFT])[_ids(side.draft_ids)] = _draft_pages(
+            side, rank, 0, _NO_LIMIT
+        )
     return side
 
 
 @functools.cache
-def _decode(tp: int, dcp: int) -> _Side:
-    return _build_side(tp, dcp, f"D-tp{tp}-dcp{dcp}")
+def _decode(tp: int, dcp: int, num_tokens: int, window: int) -> _Side:
+    return _build_side(
+        tp,
+        dcp,
+        _name("D", tp, dcp, num_tokens, window),
+        num_tokens=num_tokens,
+        window=window,
+    )
+
+
+def _limit(prefill: _Side, decode: _Side) -> int:
+    """Where the bytes a decode holds from the prefill end. Peers of the same
+    geometry pair their blocks one to one and read them whole. Otherwise a
+    pull reads the units of the smaller block holding the prompt and zeroes
+    the rest."""
+    if (prefill.tp, prefill.dcp, prefill.block_size) == (
+        decode.tp,
+        decode.dcp,
+        decode.block_size,
+    ):
+        return _NO_LIMIT
+    unit = min(prefill.block_size, decode.block_size)
+    return cdiv(decode.num_tokens, unit) * unit
 
 
 def _metadata(side: _Side, rank: int) -> NixlAgentMetadata:
@@ -798,8 +908,8 @@ def _metadata(side: _Side, rank: int) -> NixlAgentMetadata:
 
 
 def _handshake(worker: NixlConnectorWorker, prefill: _Side) -> list[int]:
-    """What `_nixl_handshake` does: learn the prefill's interleave from its
-    first rank, then load the ranks holding what this rank holds."""
+    """What `_nixl_handshake` does: learn the prefill's interleave from a
+    rank, then load the ranks holding what this rank holds."""
     targets = worker._handshake_target_ranks(
         prefill.tp, prefill.dcp, _metadata(prefill, 0)
     )
@@ -813,12 +923,15 @@ def _handshake(worker: NixlConnectorWorker, prefill: _Side) -> list[int]:
     return targets
 
 
-def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
+def _pull(
+    prefill: _Side, decode: _Side, hit: int, extra_state: bool = False
+) -> dict[str, list[bytes]]:
     """Every decode rank pulls the request, its prefix cache holding the
-    first `hit` DSA blocks. Returns the notifications sent to each prefill
-    rank's agent."""
-    request = f"{prefill.engine_id}->{decode.engine_id}:{hit}"
-    num_tokens = _num_tokens()
+    first `hit` DSA blocks of each DCP rank. With `extra_state`, the decode
+    lists a second state block, for the token it recomputes. Returns the
+    notifications sent to each prefill rank's agent."""
+    request = f"{prefill.engine_id}->{decode.engine_id}:{hit}:{extra_state}"
+    limit = _limit(prefill, decode)
     notifs: dict[str, list[bytes]] = defaultdict(list)
     for rank, worker in decode.workers.items():
         decode.raws[rank].fill_(0xAA)
@@ -829,17 +942,21 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
                 (_INDEXER_KIND, _indexer_name(layer)),
             ):
                 _pages(caches[name])[_ids(decode.dsa_ids[:hit])] = _dsa_pages(
-                    decode, rank, kind, layer, hit
+                    decode, rank, kind, layer, hit, limit
                 )
         targets = _handshake(worker, prefill)
-        assert set().union(*worker.source_ranks[prefill.engine_id]) <= set(targets)
+        sources = worker.source_ranks[prefill.engine_id]
+        assert set().union(*sources) <= set(targets)
+        # The draft is read from the prefill rank holding each of its heads.
+        assert set(sources[2]) == _draft_sources(prefill.tp, decode.tp, rank)
         nixl = worker.nixl_wrapper
         nixl.xfers.clear()
         nixl.notifs.clear()
+        kda_ids = [decode.kda_id, decode.spare_id] if extra_state else [decode.kda_id]
         metadata = NixlConnectorMetadata()
         metadata.add_new_req_to_recv(
             request_id=request,
-            local_block_ids=(decode.dsa_ids[hit:], [decode.kda_id], decode.draft_ids),
+            local_block_ids=(decode.dsa_ids[hit:], kda_ids, decode.draft_ids),
             kv_transfer_params={
                 "remote_block_ids": [
                     prefill.dsa_ids,
@@ -852,7 +969,7 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
                 "remote_port": 1234,
                 "tp_size": prefill.tp,
                 "dcp_size": prefill.dcp,
-                "remote_num_tokens": num_tokens,
+                "remote_num_tokens": decode.num_tokens,
             },
             local_num_computed_blocks=(hit, 0, 0),
         )
@@ -871,9 +988,11 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
 
 def _check_decode(prefill: _Side, decode: _Side) -> None:
     """Every page of the request holds what the prefill holds of it, zeros
-    past the prompt and before the prefill's draft window, and nothing else
-    changed."""
+    where the pull reads nothing (past the units holding the prompt, and
+    before the prefill's draft window), and nothing else changed: a second
+    state block on the decode, for the token it recomputes, gets nothing."""
     prefill_start = int(prefill.draft_positions()[0]) * prefill.block_size
+    limit = _limit(prefill, decode)
     for rank, caches in decode.caches.items():
         expected = []
         for layer in _DSA_LAYERS:
@@ -881,12 +1000,14 @@ def _check_decode(prefill: _Side, decode: _Side) -> None:
                 (_MLA_KIND, _mla_name(layer)),
                 (_INDEXER_KIND, _indexer_name(layer)),
             ):
-                pages = _dsa_pages(decode, rank, kind, layer, len(decode.dsa_ids))
+                pages = _dsa_pages(
+                    decode, rank, kind, layer, len(decode.dsa_ids), limit
+                )
                 expected.append((name, decode.dsa_ids, pages))
         for layer in _KDA_LAYERS:
             pages = _kda_page(decode, rank, layer)
             expected.append((_kda_name(layer), [decode.kda_id], pages))
-        pages = _draft_pages(decode, rank, prefill_start)
+        pages = _draft_pages(decode, rank, prefill_start, limit)
         expected.append((_DRAFT, decode.draft_ids, pages))
         for name, ids, pages in expected:
             got = _pages(caches[name])[_ids(ids)]
@@ -898,6 +1019,80 @@ def _check_decode(prefill: _Side, decode: _Side) -> None:
         assert bool((decode.raws[rank] == 0xAA).all()), (
             f"decode rank {rank} changed bytes outside the request's pages"
         )
+
+
+def _check_notifs(prefill: _Side, decode: _Side, notifs: dict[str, list[bytes]]):
+    """Each prefill rank hears from exactly the decode ranks it counts on."""
+    topo = decode.workers[0].transfer_topo
+    assert topo is not None
+    for rank in range(prefill.tp):
+        messages = notifs[f"{prefill.engine_id}:{rank}"]
+        counts = {int(msg.decode().rsplit(":", 1)[1]) for msg in messages}
+        assert counts == {len(messages)}, (rank, counts, len(messages))
+        assert len(messages) == topo.remote_consumer_count(prefill.engine_id, rank)
+
+
+def _run_pull(p_cfg, d_cfg, num_tokens, window, hit, extra_state=False) -> None:
+    d_tp, d_dcp = d_cfg
+    if hit * _block_size(d_tp) * d_dcp >= num_tokens:
+        pytest.skip("a prefix cache hit of a block would cover the prompt")
+    prefill = _prefill(*p_cfg, num_tokens, window)
+    decode = _decode(*d_cfg, num_tokens, window)
+    notifs = _pull(prefill, decode, hit, extra_state)
+    _check_decode(prefill, decode)
+    _check_notifs(prefill, decode, notifs)
+
+
+# T1: P TP8 DCP8 -> D TP16 DCP16, T2: P TP1 -> D TP4 DCP4, and the reverses.
+_T1 = ((8, 8), (16, 16))
+_T2 = ((1, 1), (4, 4))
+_T_SHAPES = [_T1, _T1[::-1], _T2, _T2[::-1]]
+_MAIN_SHAPES = [
+    *_T_SHAPES,
+    # TP != DCP on one side or both.
+    ((8, 4), (16, 8)),
+    ((2, 1), (8, 4)),
+    ((16, 8), (4, 1)),
+    # The same geometry: blocks pair one to one and are read whole.
+    ((8, 8), (8, 8)),
+]
+
+
+def _shape_id(shape) -> str:
+    (p_tp, p_dcp), (d_tp, d_dcp) = shape
+    return f"P-tp{p_tp}dcp{p_dcp}-D-tp{d_tp}dcp{d_dcp}"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("hit", [0, 1])
+@pytest.mark.parametrize("num_tokens", _NUM_TOKENS)
+@pytest.mark.parametrize(
+    "shape,window",
+    # Both draft windows for T1, T2 and their reverses.
+    [
+        (shape, window)
+        for shape in _MAIN_SHAPES
+        for window in _WINDOWS
+        if window == _WINDOWS[0] or shape in _T_SHAPES
+    ],
+    ids=lambda value: _shape_id(value) if isinstance(value, tuple) else f"w{value}",
+)
+def test_hetero_dcp_pull_is_byte_exact(shape, window, num_tokens, hit):
+    """Decode ranks pull a request from prefill ranks of other TP and DCP
+    sizes and block sizes, then run the reads as memory copies: every byte
+    lands where the decode rank holds it, and each prefill rank hears from
+    exactly the decode ranks it counts on."""
+    _run_pull(*shape, num_tokens, window, hit)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("hit", [0, 1])
+@pytest.mark.parametrize("shape", _T_SHAPES, ids=_shape_id)
+def test_hetero_dcp_pull_state_lands_at_prefill_position(shape, hit):
+    """A decode lists one more state block than its prefill, for the token it
+    recomputes: as without DCP, the prefill's last state lands in the decode
+    block at its position, the one before, and the last stays untouched."""
+    _run_pull(*shape, _NUM_TOKENS[-1], _WINDOWS[0], hit, extra_state=True)
 
 
 _SIDES = [
@@ -915,38 +1110,27 @@ _SIDES = [
 ]
 
 
+@pytest.mark.slow_test
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("hit", [0, 1])
+@pytest.mark.parametrize("num_tokens", _NUM_TOKENS)
 @pytest.mark.parametrize(
-    "p_cfg,d_cfg",
+    "shape",
     [(p, d) for p in _SIDES for d in _SIDES if p[1] > 1 or d[1] > 1],
-    ids=lambda cfg: f"tp{cfg[0]}dcp{cfg[1]}",
+    ids=_shape_id,
 )
-def test_hetero_dcp_pull_is_byte_exact(p_cfg, d_cfg, hit):
-    """Decode ranks pull a request from prefill ranks of other TP and DCP
-    sizes and block sizes, then run the reads as memory copies: every byte
-    lands where the decode rank holds it, and each prefill rank hears from
-    exactly the decode ranks it counts on."""
-    prefill, decode = _prefill(*p_cfg), _decode(*d_cfg)
-    notifs = _pull(prefill, decode, hit)
-    _check_decode(prefill, decode)
-
-    topo = decode.workers[0].transfer_topo
-    assert topo is not None
-    for rank in range(prefill.tp):
-        messages = notifs[f"{prefill.engine_id}:{rank}"]
-        counts = {int(msg.decode().rsplit(":", 1)[1]) for msg in messages}
-        assert counts == {len(messages)}, (rank, counts, len(messages))
-        assert len(messages) == topo.remote_consumer_count(prefill.engine_id, rank)
+def test_hetero_dcp_pull_is_byte_exact_all_shapes(shape, num_tokens, hit):
+    """`test_hetero_dcp_pull_is_byte_exact` over every pair of shapes."""
+    _run_pull(*shape, num_tokens, _WINDOWS[0], hit)
 
 
 @pytest.mark.cpu_test
 def test_hetero_dcp_handshake_guards():
     """Pulls between different DCP sizes are accepted with prefix caching on;
     pushes, interleaves other than the logical block, blocks that do not
-    divide one another and draft caches sharded on one side only are
-    refused."""
-    prefill = _prefill(8, 8)
+    divide one another, draft caches sharded on one side only and sources
+    outside the handshake targets are refused."""
+    prefill = _prefill(8, 8, _NUM_TOKENS[-1], _WINDOWS[0])
 
     def decode(tp=16, dcp=16):
         return _build_side(tp, dcp, f"D-guard-tp{tp}-dcp{dcp}", ranks=[0]).workers[0]
@@ -961,6 +1145,14 @@ def test_hetero_dcp_handshake_guards():
     worker = decode()
     assert worker.vllm_config.cache_config.enable_prefix_caching
     pull(worker)
+
+    # A remote rank the pull reads from must be one handshaken with.
+    worker = decode()
+    with (
+        patch.object(worker, "_handshake_target_ranks", return_value=[]),
+        pytest.raises(RuntimeError, match="not among the ranks it handshakes with"),
+    ):
+        pull(worker)
 
     worker = decode()
     worker._TRANSFER_MODE = "push"
@@ -979,9 +1171,10 @@ def test_hetero_dcp_handshake_guards():
     with pytest.raises(NotImplementedError, match="same interleave"):
         pull(decode(8, 8), cp_kv_cache_interleave_size=_block_size(8) // 2)
 
+    # Blocks that do not nest: 192 tokens against 128.
     odd_block = 3 * _block_size(8) // 2
     odd = _build_side(4, 4, "P-guard-odd", ranks=[0], block_size=odd_block)
-    with pytest.raises(NotImplementedError, match="matching P/D logical block sizes"):
+    with pytest.raises(NotImplementedError, match="divide one another"):
         pull(decode(8, 8), side=odd)
 
     sharded = _build_side(8, 8, "P-guard-sharded", ranks=[0], draft_sharded=True)
