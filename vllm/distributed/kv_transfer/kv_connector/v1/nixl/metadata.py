@@ -78,8 +78,9 @@ HB_NOTIF_PREFIX = "HB:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Add the pull-mode lease pin message (LEASE_PIN_MSG) to the side channel
+#  21: Advertise the cache groups every DCP rank holds whole
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -109,6 +110,9 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # Cache groups every DCP rank holds whole (`get_dcp_replicated_group_ids`).
+    # A peer cannot tell from its own specs: at DCP 1 a draft is not marked.
+    dcp_replicated_groups: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -265,6 +269,7 @@ class HeartbeatInfo:
     tp_size: int
     dcp_size: int = 1
     pp_size: int = 1
+    cp_interleave_size: int = 0
     # remote req id -> (exported lease deadline, seconds per renewal), when the
     # remote exports both; used to model the lease (`_record_heartbeat_sent`).
     leases: dict[ReqId, tuple[float, int]] = field(default_factory=dict)
@@ -290,6 +295,8 @@ class ReqMeta:
     local_physical_block_ids: BlockIds
     tp_size: int
     dcp_size: int = 1
+    # Tokens a remote DCP rank holds in a row; 0: as many as ours.
+    cp_interleave_size: int = 0
     # Per-KV-cache-group logical blocks this rank already holds, i.e. its
     # prefix-cache hit. Fixes where this rank's DCP slice starts relative to
     # the remote's; kept per-group since hybrid models (e.g. SWA+FA) can have
@@ -347,6 +354,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             # P workers don't need to receive these from proxy here.
             tp_size=kv_transfer_params.get("tp_size", 1),
             dcp_size=kv_transfer_params.get("dcp_size", 1),
+            cp_interleave_size=kv_transfer_params.get("cp_interleave_size", 0),
             remote_block_size=kv_transfer_params.get("remote_block_size"),
             pp_size=kv_transfer_params.get("pp_size", 1),
             local_num_computed_blocks=local_num_computed_blocks,
