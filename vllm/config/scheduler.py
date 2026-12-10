@@ -95,7 +95,10 @@ class SchedulerConfig:
     this bounds how fast they start. `None` (default) means no limit.
 
     Requests identified by the connector as async loads wait separately, so
-    this limit does not block ordinary waiting requests. Starting loads while
+    this limit does not block ordinary waiting requests. Any other request
+    (e.g. a host-store load in the ordinary waiting queue) held back only by
+    this limit is skipped for the step, so requests behind it still run.
+    Starting loads while
     the running batch is full still requires `max_num_inflight_kv_loads`.
 
     **Experimental**: this option may be changed or removed in a future release.

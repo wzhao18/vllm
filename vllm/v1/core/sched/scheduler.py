@@ -1782,16 +1782,27 @@ class Scheduler(SchedulerInterface):
                     load_kv_async, same_step_load = True, False
                     self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
 
+                async_load_cap_hit = (
+                    load_kv_async and num_async_kv_loads >= max_async_kv_loads
+                )
                 if (
                     load_kv_async
-                    and (
-                        num_async_kv_loads >= max_async_kv_loads
-                        or not self._admits_inflight_kv_load()
-                    )
+                    and (async_load_cap_hit or not self._admits_inflight_kv_load())
                 ) or (loads_only and not load_kv_async):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
+                        if (
+                            async_load_cap_hit
+                            and not loads_only
+                            and self._admits_inflight_kv_load()
+                        ):
+                            # Held back only by this step's load-start cap (e.g.
+                            # a host-store load, which waits in self.waiting):
+                            # it starts on a later step; requests behind it
+                            # still run.
+                            skip_request(request_queue)
+                            continue
                         break
                     take_async_kv = False
                     continue
@@ -1956,11 +1967,17 @@ class Scheduler(SchedulerInterface):
                     ):
                         # The prompt does not finish in this step: load async.
                         same_step_load = False
-                        if num_async_kv_loads >= max_async_kv_loads or (
-                            not self._admits_inflight_kv_load()
-                        ):
+                        async_load_cap_hit = num_async_kv_loads >= max_async_kv_loads
+                        if async_load_cap_hit or not self._admits_inflight_kv_load():
                             # Past an async KV load limit, as above.
                             if request_queue is not self.async_kv_waiting:
+                                if async_load_cap_hit and (
+                                    self._admits_inflight_kv_load()
+                                ):
+                                    # Only the per-step cap: start it later,
+                                    # as above.
+                                    skip_request(request_queue)
+                                    continue
                                 break
                             take_async_kv = False
                             continue
