@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NIXL pulls between prefill and decode of different DCP sizes and block sizes.
+"""NIXL pulls between prefill and decode of different DCP sizes, block sizes
+and DCP interleaves.
 
-With NIXL pull, each side's DCP interleave is its logical block, so DCP rank
-`r` of a side holds token `t` when `t // block_size % dcp_size == r`. The
-tests check the connector against owners enumerated token by token and head
-by head, and pull a request byte for byte between real workers."""
+DCP rank `r` of a side holds token `t` when `t // interleave % dcp_size == r`,
+the interleave dividing the logical block (by default, under NIXL pull, it
+is the logical block). The tests check the connector against owners
+enumerated token by token and head by head, and pull a request byte for byte
+between real workers."""
 
 import ctypes
 import functools
@@ -44,7 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
 )
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     ComponentSpec,
@@ -101,6 +103,46 @@ def test_dcp_shared_ranks_match_token_owners(
     if interleave == remote_interleave:
         run = dcp_run_length(interleave, dcp_size, remote_interleave, remote_dcp_size)
         assert run == math.gcd(dcp_size, remote_dcp_size)
+
+
+@pytest.mark.parametrize(
+    "dcp_size,interleave,block_size",
+    [(1, 1, 64), (2, 64, 64), (4, 16, 64), (3, 8, 48), (16, 1, 16), (4, 64, 1024)],
+)
+@pytest.mark.parametrize("unit", [1, 8, 16])
+@pytest.mark.parametrize("num_computed_blocks", [0, 2])
+def test_transfer_block_positions_match_token_owners(
+    dcp_size, interleave, block_size, unit, num_computed_blocks
+):
+    """A DCP rank holds its tokens in a row in its blocks, past its prefix
+    cache hit; each `unit` of them that does not straddle a chunk is a run of
+    the request at the position `transfer_block_positions` finds."""
+    if (interleave if dcp_size > 1 else block_size) % unit:
+        pytest.skip("a unit would straddle chunks")
+    tokens = np.arange((num_computed_blocks + 3) * block_size * dcp_size)
+    for rank in range(dcp_size):
+        held = tokens[_owners(interleave, dcp_size, tokens) == rank]
+        units = held[num_computed_blocks * block_size :].reshape(-1, unit)
+        assert (np.diff(units, axis=1) == 1).all()
+        positions = transfer_block_positions(
+            len(units),
+            block_size // unit,
+            dcp_size=dcp_size,
+            dcp_rank=rank,
+            num_computed_blocks=num_computed_blocks,
+            chunk_blocks=interleave // unit,
+        )
+        assert (positions * unit).tolist() == units[:, 0].tolist()
+        if interleave == block_size:
+            # A whole block to a rank, the default.
+            default = transfer_block_positions(
+                len(units),
+                block_size // unit,
+                dcp_size=dcp_size,
+                dcp_rank=rank,
+                num_computed_blocks=num_computed_blocks,
+            )
+            assert default.tolist() == positions.tolist()
 
 
 # (TP, DCP) sizes up to 16, with DCP spanning TP or not.
@@ -266,7 +308,7 @@ def test_pair_blocks_reads_each_lacked_unit_once(
 # Byte-exact pulls between real workers
 # ======================================================================
 
-# Tokens of a kernel block on both sides; the logical blocks differ.
+# Tokens of a kernel block, unless a side says otherwise.
 _KERNEL = 16
 _MLA, _STATE, _DRAFT = (
     "model.layers.0.self_attn.attn",
@@ -410,24 +452,32 @@ class _Side:
     mla_ids: list[int]
     state_ids: list[int]
     draft_ids: list[int]
+    # Tokens a DCP rank holds in a row.
+    interleave: int = 1
+    kernel: int = _KERNEL
     workers: dict[int, NixlConnectorWorker] = field(default_factory=dict)
     caches: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
 
     @property
     def per_block(self) -> int:
-        return self.block_size // _KERNEL
+        return self.block_size // self.kernel
+
+    @property
+    def layout(self) -> tuple[int, ...]:
+        return self.dcp, self.interleave, self.block_size, self.kernel
 
     def kernel_ids(self, ids: list[int]) -> torch.Tensor:
         return torch.from_numpy(expand_block_ids(ids, self.per_block))
 
     def mla_pages(self, rank: int, num: int, limit: int) -> torch.Tensor:
-        """The kernel pages of a rank's first `num` MLA blocks: a block of
+        """The kernel pages of a rank's first `num` MLA blocks: `interleave`
         tokens to a DCP rank in turn."""
-        blocks = rank % self.dcp + np.arange(num) * self.dcp
-        tokens = blocks[:, None] * self.block_size + np.arange(self.block_size)
-        tokens = tokens.reshape(-1, _KERNEL)
+        held = np.arange(num * self.block_size)
+        chunk = self.interleave
+        tokens = held // chunk * chunk * self.dcp + rank % self.dcp * chunk
+        tokens = (tokens + held % chunk).reshape(-1, self.kernel)
         codes = _token_bytes(_MLA_KIND, tokens, tokens, 8, self.num_tokens, limit)
-        return codes.reshape(len(tokens), _KERNEL * 8)
+        return codes.reshape(len(tokens), self.kernel * 8)
 
     def state_page(self, rank: int) -> torch.Tensor:
         heads = sorted(_heads(self.tp, rank, _STATE_HEADS))
@@ -437,11 +487,11 @@ class _Side:
         """The kernel pages of the first `num` draft blocks, `[heads, tokens,
         K|V]` each, which every DCP rank holds."""
         heads = np.array(sorted(_heads(self.tp, rank, _DRAFT_HEADS)))
-        tokens = np.arange(num * self.block_size).reshape(-1, 1, _KERNEL)
+        tokens = np.arange(num * self.block_size).reshape(-1, 1, self.kernel)
         index = tokens * _DRAFT_HEADS + heads[:, None]
         tokens = np.broadcast_to(tokens, index.shape).copy()
         codes = _token_bytes(_DRAFT_KIND, index, tokens, 4, self.num_tokens, limit)
-        return codes.reshape(len(index), len(heads) * _KERNEL * 4)
+        return codes.reshape(len(index), len(heads) * self.kernel * 4)
 
 
 def _specs(tp: int, dcp: int, block_size: int) -> dict[str, object]:
@@ -478,7 +528,7 @@ def _specs(tp: int, dcp: int, block_size: int) -> dict[str, object]:
 
 def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
     """A real worker of the side's rank over fresh caches, kernel blocks of
-    `_KERNEL` tokens, every byte 0xAA."""
+    the side's, every byte 0xAA."""
     vllm_config = create_vllm_config(
         block_size=side.block_size, max_model_len=4096, kv_role="kv_both"
     )
@@ -487,12 +537,7 @@ def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
     parallel_config = vllm_config.parallel_config
     object.__setattr__(parallel_config, "decode_context_parallel_size", side.dcp)
-    # The interleave NIXL resolves under DCP: the logical block.
-    object.__setattr__(
-        parallel_config,
-        "cp_kv_cache_interleave_size",
-        side.block_size if side.dcp > 1 else 1,
-    )
+    object.__setattr__(parallel_config, "cp_kv_cache_interleave_size", side.interleave)
     specs = _specs(side.tp, side.dcp, side.block_size)
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -509,7 +554,7 @@ def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
         else:
             heads = spec.num_kv_heads
             width = spec.page_size_bytes // (heads * side.block_size)
-            shape = (num_blocks * side.per_block, heads, _KERNEL, width)
+            shape = (num_blocks * side.per_block, heads, side.kernel, width)
         caches[name] = torch.full(shape, 0xAA, dtype=torch.uint8)
     backend = MagicMock()
     backend.get_name.return_value = "FLASHMLA"
@@ -522,7 +567,7 @@ def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
         patch.object(bw, "get_tensor_model_parallel_rank", return_value=rank),
         patch.object(bw, "get_tensor_model_parallel_world_size", return_value=side.tp),
         patch.object(bw, "get_current_attn_backends", return_value=[backend]),
-        patch.object(bw, "select_common_block_size", lambda *_: _KERNEL),
+        patch.object(bw, "select_common_block_size", lambda *_: side.kernel),
         patch.object(bw, "current_platform", platform),
         set_current_vllm_config(vllm_config),
     ):
@@ -534,14 +579,26 @@ def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
     return worker
 
 
-def _side(role: str, tp: int, dcp: int, block_size: int, num_tokens: int) -> _Side:
+def _side(
+    role: str,
+    num_tokens: int,
+    tp: int,
+    dcp: int,
+    block_size: int,
+    interleave: int = 0,
+    kernel: int = _KERNEL,
+) -> _Side:
     """The workers of an engine, with the request's blocks listed in an order
     of its own: its MLA blocks, its state block (and one spare), its draft
-    blocks."""
+    blocks. The interleave defaults to the one NIXL resolves under DCP, the
+    logical block."""
+    interleave = interleave or (block_size if dcp > 1 else 1)
     num_mla = cdiv(num_tokens, block_size * dcp)
     num_draft = cdiv(num_tokens, block_size)
     num_blocks = num_mla + num_draft + 2
-    engine_id = f"{role}-tp{tp}-dcp{dcp}-b{block_size}-n{num_tokens}"
+    engine_id = (
+        f"{role}-tp{tp}-dcp{dcp}-b{block_size}-i{interleave}-k{kernel}-n{num_tokens}"
+    )
     rng = np.random.default_rng(zlib.crc32(engine_id.encode()))
     ids = rng.permutation(num_blocks).tolist()
     side = _Side(
@@ -553,6 +610,8 @@ def _side(role: str, tp: int, dcp: int, block_size: int, num_tokens: int) -> _Si
         mla_ids=ids[:num_mla],
         state_ids=ids[num_mla : num_mla + 2],
         draft_ids=ids[num_mla + 2 :],
+        interleave=interleave,
+        kernel=kernel,
     )
     for rank in range(tp):
         side.workers[rank] = _worker(side, rank, num_blocks)
@@ -560,10 +619,10 @@ def _side(role: str, tp: int, dcp: int, block_size: int, num_tokens: int) -> _Si
 
 
 @functools.cache
-def _prefill(tp: int, dcp: int, block_size: int, num_tokens: int) -> _Side:
-    """A prefill holding the request, other nonzero bytes past the prompt.
-    Pulls only read it, so tests share it."""
-    side = _side("P", tp, dcp, block_size, num_tokens)
+def _prefill(num_tokens: int, *layout: int) -> _Side:
+    """A prefill of a `_side` layout holding the request, other nonzero bytes
+    past the prompt. Pulls only read it, so tests share it."""
+    side = _side("P", num_tokens, *layout)
     for rank, caches in side.caches.items():
         pages = side.mla_pages(rank, len(side.mla_ids), _NO_LIMIT)
         caches[_MLA].view(-1, pages.shape[1])[side.kernel_ids(side.mla_ids)] = pages
@@ -589,7 +648,7 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
     # What the prefill's pull scheduler advertises.
     parallel_config = prefill.workers[0].vllm_config.parallel_config
     interleave = parallel_config.cp_kv_cache_interleave_size
-    limit = cdiv(decode.num_tokens, _KERNEL) * _KERNEL
+    limit = cdiv(decode.num_tokens, decode.kernel) * decode.kernel
     draft_hit = hit * decode.dcp
     notifs: dict[str, list[bytes]] = defaultdict(list)
     for rank, worker in decode.workers.items():
@@ -616,6 +675,8 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
             )
             for target in targets
         }
+        info = worker.transfer_topo.get_engine_info(prefill.engine_id)
+        assert info.dcp_unit_splits == _unit_splits(prefill, decode)
         sources = worker.source_ranks[prefill.engine_id]
         assert set().union(*sources) <= set(targets)
         # Every DCP rank holds the draft whole: read our heads by TP alone.
@@ -668,19 +729,39 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
     return notifs
 
 
-def _check_decode(decode: _Side) -> None:
+def _unit_splits(prefill: _Side, decode: _Side) -> tuple[int, ...]:
+    """What the decode cuts a prefill transfer block of each cache group
+    into: under DCP, when the two lay out a request differently, an MLA block
+    into runs in one DCP chunk on both sides, and none when the chunks are
+    multiples of it."""
+    if max(prefill.dcp, decode.dcp) == 1 or prefill.layout == decode.layout:
+        return ()
+    block = math.gcd(prefill.kernel, decode.kernel)
+    chunks = [side.interleave for side in (prefill, decode) if side.dcp > 1]
+    return block // math.gcd(block, *chunks), 1, 1
+
+
+def _check_decode(prefill: _Side, decode: _Side) -> None:
     """Every page of the request holds what the prefill holds of it up to the
-    kernel block of the last token, and zeros past it. The spare state block
-    and every other byte are untouched."""
-    limit = cdiv(decode.num_tokens, _KERNEL) * _KERNEL
+    transfer block of the last token, and zeros past it; all of what the
+    prefill holds when both lay out the request alike. A transfer block is a
+    kernel block, or a run of it in one DCP chunk on both sides. The spare
+    state block and every other byte are untouched."""
+    mla_limit = draft_limit = _NO_LIMIT
+    if prefill.layout != decode.layout:
+        block = math.gcd(prefill.kernel, decode.kernel)
+        chunks = [side.interleave for side in (prefill, decode) if side.dcp > 1]
+        mla_limit = round_up(decode.num_tokens, math.gcd(block, *chunks))
+        draft_limit = round_up(decode.num_tokens, block)
     for rank, caches in decode.caches.items():
+        num_mla, num_draft = len(decode.mla_ids), len(decode.draft_ids)
         expected = [
-            (_MLA, decode.mla_ids, decode.mla_pages(rank, len(decode.mla_ids), limit)),
+            (_MLA, decode.mla_ids, decode.mla_pages(rank, num_mla, mla_limit)),
             (_STATE, decode.state_ids[:1], decode.state_page(rank)),
             (
                 _DRAFT,
                 decode.draft_ids,
-                decode.draft_pages(rank, len(decode.draft_ids), limit),
+                decode.draft_pages(rank, num_draft, draft_limit),
             ),
         ]
         for name, ids, pages in expected:
@@ -712,10 +793,11 @@ def _block_size(tp: int) -> int:
     return _KERNEL * 16 // tp
 
 
-# (TP, DCP, logical block size) of the prefill, then of the decode.
+# (TP, DCP, logical block size, interleave[, kernel block size]) of the
+# prefill, then of the decode; interleave 0: the logical block.
 _SHAPES = [
     *(
-        ((p_tp, p_dcp, _block_size(p_tp)), (d_tp, d_dcp, _block_size(d_tp)))
+        ((p_tp, p_dcp, _block_size(p_tp), 0), (d_tp, d_dcp, _block_size(d_tp), 0))
         for (p_tp, p_dcp), (d_tp, d_dcp) in [
             ((8, 8), (16, 16)),
             ((16, 16), (8, 8)),
@@ -724,9 +806,24 @@ _SHAPES = [
         ]
     ),
     # Blocks that do not nest: 48 tokens against 32.
-    ((2, 2, 48), (4, 4, 32)),
+    ((2, 2, 48, 0), (4, 4, 32, 0)),
     # No DCP, only the block sizes differ.
-    ((2, 1, _block_size(2)), (4, 1, _block_size(4))),
+    ((2, 1, _block_size(2), 0), (4, 1, _block_size(4), 0)),
+    # Interleaves smaller than the block, of a kernel block (16 tokens) or of
+    # half of one.
+    ((8, 8, 128, 16), (16, 16, 128, 16)),
+    ((1, 1, 256, 0), (4, 4, 64, 8)),
+    ((4, 4, 64, 8), (1, 1, 256, 0)),
+    # Different interleaves, and a token to a rank in turn.
+    ((2, 2, 64, 8), (4, 4, 64, 16)),
+    ((2, 2, 16, 1), (4, 4, 16, 8)),
+    ((2, 2, 16, 1), (4, 4, 16, 1)),
+    # Interleaves below the block, with a decode prefix hit of a block.
+    ((4, 4, 32, 8), (8, 8, 32, 8)),
+    # Kernel blocks that differ as well, cut into half-block units.
+    ((4, 4, 32, 8, 16), (8, 8, 32, 8, 32)),
+    # The same layout on both sides, paired block to block.
+    ((4, 4, 64, 8), (4, 4, 64, 8)),
 ]
 
 
@@ -734,31 +831,51 @@ _SHAPES = [
 @pytest.mark.parametrize("num_tokens", [10, 1003])
 @pytest.mark.parametrize("shape", _SHAPES, ids=str)
 def test_hetero_dcp_pull_is_byte_exact(shape, num_tokens, hit):
-    """Decode ranks pull a request from prefill ranks of another DCP size and
-    block size, and run the reads as memory copies: every byte lands where the
-    decode rank holds it, and each prefill rank hears from exactly the decode
-    ranks it counts on."""
-    (p_tp, p_dcp, p_block), (d_tp, d_dcp, d_block) = shape
+    """Decode ranks pull a request from prefill ranks of another DCP size,
+    block size or interleave, and run the reads as memory copies: every byte
+    lands where the decode rank holds it, and each prefill rank hears from
+    exactly the decode ranks it counts on."""
+    prefill_layout, decode_layout = shape
+    _, d_dcp, d_block, *_ = decode_layout
     if hit * d_block * d_dcp >= num_tokens:
         pytest.skip("the prefix cache hit would cover the prompt")
-    prefill = _prefill(p_tp, p_dcp, p_block, num_tokens)
-    decode = _side("D", d_tp, d_dcp, d_block, num_tokens)
+    prefill = _prefill(num_tokens, *prefill_layout)
+    decode = _side("D", num_tokens, *decode_layout)
     notifs = _pull(prefill, decode, hit)
-    _check_decode(decode)
+    _check_decode(prefill, decode)
     _check_notifs(prefill, notifs)
 
 
-def test_pinned_interleave_is_refused_between_different_layouts():
-    """A DCP rank that does not hold whole blocks can only pair with a peer
-    laying out a request alike."""
-    prefill = _prefill(2, 2, 32, 100)
-    decode = _side("D-pinned", 4, 4, 32, 100)
-    worker = decode.workers[0]
-    assert worker.transfer_topo is not None
-    worker.transfer_topo.cp_interleave_size = 16
-    with pytest.raises(NotImplementedError, match="local cp_kv_cache_interleave"):
-        worker.add_remote_agent(
-            _metadata(prefill, 0), 0, 2, 2, remote_cp_interleave_size=32
+def test_interleave_that_splits_blocks_is_refused():
+    """A remote whose DCP chunks straddle its blocks cannot be paired."""
+    prefill = _prefill(100, 2, 2, 32)
+    decode = _side("D-straddled", 100, 4, 4, 32)
+    with pytest.raises(NotImplementedError, match="remote cp_kv_cache_interleave"):
+        decode.workers[0].add_remote_agent(
+            _metadata(prefill, 0), 0, 2, 2, remote_cp_interleave_size=24
+        )
+
+
+@pytest.mark.parametrize(
+    "layout,token_major,match",
+    [
+        # Blocks whose tokens are not one after another.
+        ((32, 8), lambda *_: False, "one after another"),
+        # A token to a rank in turn cuts 256-token kernel blocks into 256.
+        ((256, 1, 256), bw.token_major, "more than 128"),
+    ],
+)
+def test_dcp_units_that_cannot_move_are_refused(layout, token_major, match):
+    """Pairing by DCP chunks smaller than the transfer block cuts it into
+    units, each one run of bytes, a bounded number to a block."""
+    prefill = _prefill(100, 2, 2, *layout)
+    decode = _side("D-units", 100, 4, 4, *layout)
+    with (
+        patch.object(bw, "token_major", token_major),
+        pytest.raises(NotImplementedError, match=match),
+    ):
+        decode.workers[0].add_remote_agent(
+            _metadata(prefill, 0), 0, 2, 2, remote_cp_interleave_size=layout[1]
         )
 
 

@@ -136,6 +136,7 @@ def region_pull_worker():
         remote_tp_size=4,
         remote_dcp_size=1,
         remote_dcp_replicated_groups=frozenset(),
+        dcp_unit_splits=(),
         remote_block_size=64,
         remote_physical_blocks_per_logical=2,
     )
@@ -175,6 +176,7 @@ def test_region_pull_ignores_allocation_padding(
         remote_tp_size=4,
         remote_dcp_size=1,
         remote_dcp_replicated_groups=frozenset(),
+        dcp_unit_splits=(),
         remote_block_size=64,
         remote_physical_blocks_per_logical=remote_ratio,
     )
