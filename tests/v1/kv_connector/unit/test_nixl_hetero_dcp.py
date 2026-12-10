@@ -10,6 +10,7 @@ enumerated token by token and head by head, and pull a request byte for byte
 between real workers."""
 
 import ctypes
+import dataclasses
 import functools
 import math
 import queue
@@ -47,12 +48,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
 )
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     ComponentSpec,
     KVCacheConfig,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -318,6 +321,8 @@ _MLA, _STATE, _DRAFT = (
 _MLA_KIND, _STATE_KIND, _DRAFT_KIND = range(3)
 # Past the bytes a prefill holds of the prompt.
 _NO_LIMIT = 1 << 40
+# Bytes of a token's values in an indexer page; the rest of its 8 are scales.
+_INDEXER_VALUES = 6
 # `(address, length)` of the memory every fake agent registered.
 _REGISTERED: list[tuple[int, int]] = []
 
@@ -455,6 +460,9 @@ class _Side:
     # Tokens a DCP rank holds in a row.
     interleave: int = 1
     kernel: int = _KERNEL
+    # Tokens of an indexer page laid out as its values, then their scales;
+    # 0: token-major MLA pages.
+    indexer_page: int = 0
     workers: dict[int, NixlConnectorWorker] = field(default_factory=dict)
     caches: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
 
@@ -477,6 +485,17 @@ class _Side:
         tokens = held // chunk * chunk * self.dcp + rank % self.dcp * chunk
         tokens = (tokens + held % chunk).reshape(-1, self.kernel)
         codes = _token_bytes(_MLA_KIND, tokens, tokens, 8, self.num_tokens, limit)
+        if page := self.indexer_page:
+            # Per page: `_INDEXER_VALUES` bytes of each token, then the rest,
+            # its scales.
+            codes = codes.reshape(-1, page, 8)
+            codes = torch.cat(
+                [
+                    codes[..., :_INDEXER_VALUES].flatten(1),
+                    codes[..., _INDEXER_VALUES:].flatten(1),
+                ],
+                dim=1,
+            )
         return codes.reshape(len(tokens), self.kernel * 8)
 
     def state_page(self, rank: int) -> torch.Tensor:
@@ -587,6 +606,7 @@ def _side(
     block_size: int,
     interleave: int = 0,
     kernel: int = _KERNEL,
+    indexer_page: int = 0,
 ) -> _Side:
     """The workers of an engine, with the request's blocks listed in an order
     of its own: its MLA blocks, its state block (and one spare), its draft
@@ -598,6 +618,7 @@ def _side(
     num_blocks = num_mla + num_draft + 2
     engine_id = (
         f"{role}-tp{tp}-dcp{dcp}-b{block_size}-i{interleave}-k{kernel}-n{num_tokens}"
+        f"-x{indexer_page}"
     )
     rng = np.random.default_rng(zlib.crc32(engine_id.encode()))
     ids = rng.permutation(num_blocks).tolist()
@@ -612,6 +633,7 @@ def _side(
         draft_ids=ids[num_mla + 2 :],
         interleave=interleave,
         kernel=kernel,
+        indexer_page=indexer_page,
     )
     for rank in range(tp):
         side.workers[rank] = _worker(side, rank, num_blocks)
@@ -619,10 +641,10 @@ def _side(
 
 
 @functools.cache
-def _prefill(num_tokens: int, *layout: int) -> _Side:
+def _prefill(num_tokens: int, *layout: int, indexer_page: int = 0) -> _Side:
     """A prefill of a `_side` layout holding the request, other nonzero bytes
     past the prompt. Pulls only read it, so tests share it."""
-    side = _side("P", num_tokens, *layout)
+    side = _side("P", num_tokens, *layout, indexer_page=indexer_page)
     for rank, caches in side.caches.items():
         pages = side.mla_pages(rank, len(side.mla_ids), _NO_LIMIT)
         caches[_MLA].view(-1, pages.shape[1])[side.kernel_ids(side.mla_ids)] = pages
@@ -904,3 +926,103 @@ def test_handshake_takes_the_prefill_interleave():
             "request", "prefill", metadata.reqs_to_recv["request"]
         )
     assert handshake.call_args.kwargs["cp_interleave_size"] == 64
+
+
+# ======================================================================
+# Indexer caches: units of whole kernel pages
+# ======================================================================
+
+
+def _indexer_backend(sizes: list) -> tuple[MagicMock, object]:
+    """A backend whose kernel pages are `sizes`, and a patch making every
+    layer looked up an attention layer of it."""
+    backend = MagicMock()
+    backend.get_supported_kernel_block_sizes.return_value = sizes
+    layer = MagicMock()
+    layer.get_attn_backend.return_value = backend
+
+    def layers(vllm_config, layer_type, layer_names=None):
+        return {name: layer for name in layer_names or ()}
+
+    return backend, patch.object(bw, "get_layers_from_vllm_config", layers)
+
+
+def _as_indexer(side: _Side) -> None:
+    """The side's MLA layer becomes an indexer cache of the same bytes."""
+    for worker in side.workers.values():
+        spec = worker._layer_specs[_MLA]
+        worker._layer_specs[_MLA] = dataclasses.replace(
+            spec, cache_role=SparseCacheRole.INDEXER
+        )
+
+
+# 128-token kernel blocks, one to a logical block: DCP chunks of `interleave`
+# tokens cut them into `interleave`-token units.
+_INDEXER_BLOCK = 128
+
+
+def _indexer_pull_setup(interleave: int, indexer_page: int = 0):
+    layout = (_INDEXER_BLOCK, interleave, _INDEXER_BLOCK)
+    prefill = _prefill(300, 2, 2, *layout, indexer_page=indexer_page)
+    decode = _side("D-indexer", 300, 4, 4, *layout, indexer_page=indexer_page)
+    _as_indexer(decode)
+    return prefill, decode
+
+
+@pytest.mark.parametrize(
+    "interleave,sizes",
+    [
+        # A unit of one 64-token page.
+        (64, [64]),
+        # A unit of two 32-token pages.
+        (64, [32]),
+    ],
+)
+def test_indexer_units_of_whole_pages_are_allowed(interleave, sizes):
+    """An indexer page holds its values, then their scales: a unit of whole
+    pages is still one run of bytes, so its blocks are cut into units."""
+    prefill, decode = _indexer_pull_setup(interleave)
+    backend, layers = _indexer_backend(sizes)
+    worker = decode.workers[0]
+    with layers:
+        worker.add_remote_agent(
+            _metadata(prefill, 0), 0, 2, 2, remote_cp_interleave_size=interleave
+        )
+    assert backend.get_supported_kernel_block_sizes.called
+    splits = worker.transfer_topo.get_engine_info(prefill.engine_id).dcp_unit_splits
+    assert splits == (_INDEXER_BLOCK // interleave, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "interleave,sizes",
+    [
+        # A 32-token unit is half a 64-token page: its values without scales.
+        (32, [64]),
+        # A 64-token unit is half a 128-token page.
+        (64, [128]),
+        # No page of a known size.
+        (64, [MultipleOf(16)]),
+    ],
+)
+def test_indexer_units_of_part_pages_are_refused(interleave, sizes):
+    """Units that are not whole indexer pages, or of pages of unknown size,
+    would split a page's values from their scales."""
+    prefill, decode = _indexer_pull_setup(interleave)
+    _, layers = _indexer_backend(sizes)
+    with layers, pytest.raises(NotImplementedError, match="whole pages"):
+        decode.workers[0].add_remote_agent(
+            _metadata(prefill, 0), 0, 2, 2, remote_cp_interleave_size=interleave
+        )
+
+
+def test_indexer_units_of_whole_pages_are_byte_exact():
+    """Both sides hold the indexer in 64-token pages, each of its 64 tokens'
+    values, then their scales; pulled in 64-token units, a page at a time,
+    every page lands whole where the decode rank holds it."""
+    page = 64
+    prefill, decode = _indexer_pull_setup(page, indexer_page=page)
+    _, layers = _indexer_backend([page])
+    with layers:
+        notifs = _pull(prefill, decode, 0)
+    _check_decode(prefill, decode)
+    _check_notifs(prefill, notifs)
