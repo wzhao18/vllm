@@ -54,10 +54,10 @@
   "golden_al": 4.16,
   "draft": "dspark, probabilistic draft, synthetic rejection",
   "weights": "MXFP4 release, MoE activation MXFP8, FP8 KV, MXFP4 indexer",
-  "prefix_cache": "policy v2 with Mamba shared-prefix checkpoints on the P; NIXL P -> D KV transfer (decode kv_consumer, DCP pair exchange)",
+  "prefix_cache": "policy v2 with Mamba shared-prefix checkpoints on the P; NIXL P -> D KV transfer (decode kv_consumer, block-level DCP interleave)",
   "rows_per_step": "B * q tokens on every decode rank (TP16 = DCP16: each rank sees all rows)",
-  "decode": "4 nodes, 16 GPUs, TP16 DCP16, max-num-seqs 32, MNBT 8192, block 1024, interleave 1, gmu 0.8887, decode_backend latency_specialized (R: sm107_specialized), sparse-indexer-topk-backend deep_select, FLASHINFER_MLA_SPARSE",
-  "prefill": "2 nodes, 8 GPUs, TP8 DCP8 EP, max-num-seqs 32, MNBT 16384, long-prefill-token-threshold 8192 adaptive, prefill-hrrn, block 1024, interleave 1, gmu 0.9117, moe-backend kimi_k3_mega_moe, sparse-indexer-topk-backend trtllm_gvr2"
+  "decode": "4 nodes, 16 GPUs, TP16 DCP16, max-num-seqs 32, MNBT 8192, block 1024, interleave auto (= block 1024), gmu 0.8887, decode_backend latency_specialized (R: sm107_specialized), sparse-indexer-topk-backend deep_select, FLASHINFER_MLA_SPARSE",
+  "prefill": "2 nodes, 8 GPUs, TP8 DCP8 EP, max-num-seqs 32, MNBT 16384, long-prefill-token-threshold 8192 adaptive, prefill-hrrn, block 1024, interleave auto (= block 1024), gmu 0.9117, moe-backend kimi_k3_mega_moe, sparse-indexer-topk-backend trtllm_gvr2"
  },
  "record_decode_env": {
   "K31_SPIN_GUARD": "0",
@@ -102,10 +102,10 @@
   "acceptance": "R within the same-config noise floor of the official hour (x and tok/s/GPU; provisional band +-3 %: 1,347-1,431 tok/s/GPU, 898-954 interactivity), TTFT90 ~0.28 s, E2EL90 ~5.10 s, gsm8k strict >= 0.98 (official 0.9826)",
   "selector": "decode role --additional-config '{\"decode_backend\": \"sm107_specialized\"}' (the render's latency_specialized renamed); prefill role --additional-config '{\"prefill_backend\": \"sm107_specialized\"}' with --attention-config dcp_prefill_layout shardq_v2, dcp_startup_guard true",
   "render_inputs": [
-   "decode and prefill args as the official render (TP16 DCP16 decode / TP8 DCP8 EP prefill, max-num-seqs 32, MNBT 8192 / 16384, block 1024, interleave 1, prefix-cache-policy v2, the render's compilation configs and capture sizes, k7 dspark probabilistic + synthetic)",
+   "decode and prefill args as the official render (TP16 DCP16 decode / TP8 DCP8 EP prefill, max-num-seqs 32, MNBT 8192 / 16384, block 1024, interleave auto (= block 1024), prefix-cache-policy v2, the render's compilation configs and capture sizes, k7 dspark probabilistic + synthetic)",
    "decode: --kernel-config flashinfer_sparse_mla_kernel trtllm (F14/F28: R's FlashInfer 0.7.6 would pick prims_ts and turn the DSA core off)",
    "--enable-kv-slot-packing, --packed-kv-state-groups 5, --packed-kv-block-size 1024 on P and D (B10/F10/F22; replace VLLM_KIMI_K3_PACKED_BLOCK_SIZE / VLLM_PACKED_KV_STATE_GROUPS)",
-   "NixlConnector extra config on P and D: max_mamba_checkpoint_backoff_tokens 0 (F00), pull_retry_remote_disconnect, kv_lease_pin_s 600, ucx_rndv_pipeline_error_handling false, nic_check strict (F20); decode dcp_pair_exchange true, transport peer_copy (B2/F23); MooncakeStore policies on the P child if present (E4/F24)",
+   "NixlConnector extra config on P and D: max_mamba_checkpoint_backoff_tokens 0 (F00), pull_retry_remote_disconnect, kv_lease_pin_s 600, ucx_rndv_pipeline_error_handling false, nic_check strict (F20); no cp_kv_cache_interleave_size pin: NIXL pull auto-resolves it to the block on both sides; MooncakeStore policies on the P child if present (E4/F24)",
    "--max-async-kv-loads-per-step 2 on D and P (C-03/E7)",
    "prefill: --prefill-admission hrrn, --prefill-admission-max-wait-s 30, adaptive LPT 8192 (B3/F21)",
    "frontend --renderer-kwargs fast_split true, token_cache_bytes 512M, skip_id_validation true; no byte_detokenizer (the 1P1D frontend did not set VLLM_K3_BYTE_DETOK)",
